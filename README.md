@@ -31,14 +31,14 @@
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Win + Enter` | Open terminal (`foot`) |
-| `Win + D` | Open application launcher (`fuzzel`) |
-| `Win + C` | Launch audio visualizer (`cava`) |
-| `Win + W` | Switch wallpaper |
-| `Win + Shift + Q` | Close focused window |
-| `Win + Shift + Space` | Toggle floating window mode |
-| `Win + 1..5` | Switch workspace |
-| `Win + Shift + E` | Exit Sway session |
+| `Alt + Enter` | Open terminal (`foot`) |
+| `Alt + D` | Open application launcher (`fuzzel`) |
+| `Alt + C` | Launch audio visualizer (`cava`) |
+| `Alt + W` | Switch wallpaper |
+| `Alt + Shift + Q` | Close focused window |
+| `Alt + Shift + Space` | Toggle floating window mode |
+| `Alt + 1..5` | Switch workspace |
+| `Alt + Shift + E` | Exit Sway session |
 
 ### Build & Run (QEMU)
 
