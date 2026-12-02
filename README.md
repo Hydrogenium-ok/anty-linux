@@ -1,7 +1,7 @@
 # anty-linux
 
 <p align="center">
-  <img width="2473" height="1075" alt="banner" src="https://github.com/user-attachments/assets/576fdb99-f722-4150-a2e1-fa54b66a2076" />
+  <img width="2473" height="1075" alt="anty2" src="https://github.com/user-attachments/assets/51697f13-95c2-4235-9be8-520af8ee0d63" />
 </p>
 
 <p align="center">
