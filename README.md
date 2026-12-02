@@ -25,7 +25,7 @@
 
 ### Screenshot
 
-<img width="1280" height="698" alt="desktop" src="https://github.com/user-attachments/assets/79481969-6a86-41a8-a2c8-fd4762359ddf" />
+<img width="1920" height="1080" alt="antydesk" src="https://github.com/user-attachments/assets/197fea0a-1dc8-4674-9768-371197584324" />
 
 ### Keybindings
 
