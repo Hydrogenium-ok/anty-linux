@@ -25,7 +25,7 @@
 
 ### Screenshot
 
-![anty desktop](assets/screenshot.png)
+<img width="1916" height="1074" alt="Desktop" src="https://github.com/user-attachments/assets/5fe8605e-6085-45ca-8b05-4819a867eca4" />
 
 ### Keybindings
 
