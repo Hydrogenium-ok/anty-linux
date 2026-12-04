@@ -51,17 +51,19 @@ fi
 # ную консоль можно явно задать ANTY_HEADLESS=1.
 if [ "${ANTY_HEADLESS:-0}" = 1 ]; then
 	set -- -nographic "$@"
+	MODE=headless
 else
 	set -- -vga virtio -usb -device usb-tablet "$@"
+	MODE=gui
 	if [ -n "${QEMU_DISPLAY:-}" ]; then
 		set -- -display "$QEMU_DISPLAY" "$@"
 	fi
 fi
 
 printf 'run.sh: %s (UEFI: %s, RAM: 512M, режим: %s)\n' \
-	"$ISO" "$FW" "${ANTY_HEADLESS:+headless}${ANTY_HEADLESS:-gui}"
+	"$ISO" "$FW" "$MODE"
 exec "$QEMU" \
-	-enable-kvm -enable-kvm -m 512M \
+	-enable-kvm -m 512M \
 	-drive "if=pflash,format=raw,readonly=on,file=$FW" \
 	-cdrom "$ISO" \
 	-boot d \
