@@ -1,5 +1,7 @@
 # anty
 
+<img width="2473" height="1075" alt="anty2" src="https://github.com/user-attachments/assets/e315f755-65d7-47af-81da-e41d72163447" />
+
 **Zero bloat. Pure Wayland.**
 
 **Same Alpine... but easier..**
