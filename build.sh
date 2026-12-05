@@ -164,7 +164,7 @@ if ! "$APK" --root "$ROOTFS" --arch "$ARCH" --no-cache $APK_REPOS add \
 	openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg waybar foot fuzzel grim font-jetbrains-mono \
 	mesa-dri-gallium linux-lts linux-firmware-nvidia \
-	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk parted mkinitfs \
+	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS; then
 	log "WARN: apk add вернул ошибку (вероятно trigger grub в оффлайн-chroot); проверяем наличие обязательных бинарников"
 fi
@@ -185,7 +185,7 @@ fi
 PKGS_REQUIRED="openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg waybar foot fuzzel grim font-jetbrains-mono \
 	mesa-dri-gallium mesa llvm-libs linux-lts linux-firmware-nvidia \
-	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk parted mkinitfs \
+	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS"
 APK_DB=$ROOTFS/lib/apk/db/installed
 [ -f "$APK_DB" ] || die "нет базы apk: $APK_DB"
@@ -264,6 +264,7 @@ check_bin whiptail /usr/bin/whiptail /usr/sbin/whiptail
 check_bin setup-disk /usr/sbin/setup-disk /usr/bin/setup-disk
 check_bin iwd /usr/libexec/iwd /usr/sbin/iwd /usr/bin/iwd
 check_bin sfdisk /sbin/sfdisk /usr/sbin/sfdisk /usr/bin/sfdisk
+check_bin cfdisk /sbin/cfdisk /usr/sbin/cfdisk /usr/bin/cfdisk
 check_bin parted /usr/sbin/parted /usr/bin/parted
 check_bin mkinitfs /sbin/mkinitfs /usr/sbin/mkinitfs /usr/bin/mkinitfs
 check_bin grub-mkconfig /usr/sbin/grub-mkconfig /usr/bin/grub-mkconfig
@@ -289,6 +290,7 @@ eudev
 dbus
 seatd
 sfdisk
+cfdisk
 parted
 mkinitfs
 e2fsprogs
@@ -1278,23 +1280,38 @@ while :; do
 		esac
 
 		# --- список дисков --------------------------------------------------
+		# lsblk -b отдаёт размер в байтах: порог 512 МиБ сравнивается
+		# с байтами, а в меню размер переводится в человекочитаемый вид.
 		DISK_ITEMS=""
 		while IFS= read -r line; do
 			[ -n "$line" ] || continue
 			name=$(printf '%s\n' "$line" | awk '{print $1}')
 			size=$(printf '%s\n' "$line" | awk '{print $2}')
 			model=$(printf '%s\n' "$line" | awk '{$1=""; $2=""; sub(/^[ \t]+/, ""); print}')
+			# Виртуальные и вспомогательные устройства не годятся как цель:
+			# в QEMU так встречается /dev/fd0 размером 4K.
 			case "$name" in
-			/dev/loop*|/dev/zram*|/dev/sr*) continue ;;
+			/dev/fd*|/dev/loop*|/dev/ram*|/dev/zram*|/dev/sr*) continue ;;
 			esac
+			case "$size" in
+			''|*[!0-9]*) continue ;;
+			esac
+			[ "$size" -ge 536870912 ] || continue
 			[ -b "$name" ] || continue
 			if [ -n "$LIVE_DISK" ] && [ "$name" = "$LIVE_DISK" ]; then
 				continue
 			fi
 			[ -n "$model" ] || model="disk"
+			size=$(awk -v b="$size" 'BEGIN {
+				if (b >= 1099511627776) printf "%.1fT", b / 1099511627776
+				else if (b >= 1073741824) printf "%.1fG", b / 1073741824
+				else if (b >= 1048576) printf "%.1fM", b / 1048576
+				else if (b >= 1024) printf "%.1fK", b / 1024
+				else printf "%dB", b
+			}')
 			DISK_ITEMS="${DISK_ITEMS} ${name} \"${size} ${model}\""
-	done <<DISKS
-$(lsblk -d -p -n -o NAME,SIZE,MODEL)
+		done <<DISKS
+$(lsblk -d -p -n -b -o NAME,SIZE,MODEL)
 DISKS
 
 		[ -n "$DISK_ITEMS" ] || die "Не найдено подходящих дисков для установки."
