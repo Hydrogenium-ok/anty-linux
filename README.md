@@ -9,7 +9,9 @@
 anty is an ultra-light Linux distribution built on Alpine Linux. It boots with
 OpenRC, runs Sway on Wayland, and keeps the whole desktop monochrome. No
 systemd, no heavy daemons, no unnecessary services — just a fast graphical
-environment that stays under 150 MB of RAM in everyday use.
+environment that stays under 150-300 MB of RAM in everyday use.
+
+<img width="1850" height="1016" alt="изображение" src="https://github.com/user-attachments/assets/abd6eeb2-695c-4103-a98f-5999624a5607" />
 
 ## What's new in 0.2
 
