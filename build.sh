@@ -3,7 +3,7 @@
 # Хост сборки: CachyOS/Arch. Нужны: curl, cpio, squashfs-tools, xorriso, grub, mtools.
 #
 # Что получается:
-#   anty.iso (v0.2) — загрузочный UEFI-образ с OpenRC, монохромным Sway,
+#   anty.iso (v0.3) — загрузочный UEFI-образ с OpenRC, монохромным Sway,
 #              foot, Waybar, fuzzel, cava, обоями из assets/wallpapers
 #              и автологином anty.
 #
@@ -31,7 +31,7 @@ log() { printf '==> %s\n' "$*"; }
 die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "не найдена команда: $1"; }
 
-for tool in curl tar gzip cpio awk sed dd sha256sum mksquashfs xorriso grub-mkstandalone mformat mmd mcopy sort find chroot; do
+for tool in curl tar gzip cpio awk sed dd sha256sum mksquashfs xorriso grub-mkrescue mformat mmd mcopy sort find chroot; do
 	need "$tool"
 done
 [ -d "$PROJECT_DIR/assets/wallpapers" ] || die "не найден каталог assets/wallpapers"
@@ -43,6 +43,9 @@ INITRD="$WORK_DIR/initrd"
 ISODIR="$WORK_DIR/iso"
 TOOLS="$WORK_DIR/tools"
 LINUXDIR="$WORK_DIR/linux"
+# Каталог сборки (терминология задачи): здесь рождаются squashfs-модули,
+# например $BUILD_DIR/mod-firmware.
+BUILD_DIR="$WORK_DIR"
 
 mkdir -p "$CACHE"
 for d in "$ROOTFS" "$INITRD" "$ISODIR" "$TOOLS" "$LINUXDIR"; do
@@ -117,15 +120,13 @@ add_optional() {
 	}
 	OPTIONAL_PKGS="$OPTIONAL_PKGS $pkg"
 }
-# Звук и Wi-Fi firmware: ставим только то, что реально есть в main/community.
+# Звук: ставим только то, что реально есть в main/community.
+# Прошивки linux-firmware-* сюда не входят — они собираются отдельным
+# модулем firmware.squashfs (см. блок «модуль прошивок» ниже).
 add_optional pipewire
 add_optional wireplumber
 add_optional pipewire-pulse
 add_optional pamixer
-add_optional linux-firmware-iwlwifi linux-firmware-intel
-add_optional linux-firmware-rtw88
-add_optional linux-firmware-ath10k
-add_optional linux-firmware-brcm
 APK_TOOLS_VER=$(apk_version apk-tools-static)
 LINUX_VER=$(apk_version linux-lts)
 [ -n "$APK_TOOLS_VER" ] || die "не найден apk-tools-static в репозитории"
@@ -163,7 +164,7 @@ APK_REPOS="--repository $BASE_URL/main --repository $BASE_URL/community"
 if ! "$APK" --root "$ROOTFS" --arch "$ARCH" --no-cache $APK_REPOS add \
 	openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg waybar foot fuzzel grim font-jetbrains-mono \
-	mesa-dri-gallium linux-lts linux-firmware-nvidia \
+	mesa-dri-gallium linux-lts linux-firmware-none \
 	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS; then
 	log "WARN: apk add вернул ошибку (вероятно trigger grub в оффлайн-chroot); проверяем наличие обязательных бинарников"
@@ -184,7 +185,7 @@ fi
 # дозаказывается, пока всё не встанет; иначе сборка останавливается.
 PKGS_REQUIRED="openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg waybar foot fuzzel grim font-jetbrains-mono \
-	mesa-dri-gallium mesa llvm-libs linux-lts linux-firmware-nvidia \
+	mesa-dri-gallium mesa llvm-libs linux-lts linux-firmware-none \
 	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS"
 APK_DB=$ROOTFS/lib/apk/db/installed
@@ -216,6 +217,13 @@ if [ -n "$missing_pkgs" ]; then
 	die "apk не установил:$missing_pkgs — образ был бы неработоспособным (I/O ошибка при извлечении?)"
 fi
 log "Все обязательные пакеты присутствуют в базе apk"
+# Мета-пакет linux-firmware (105 подпакетов, ~1.3 ГБ файлов) не должна
+# попасть в образ: linux-lts требует лишь виртуальный linux-firmware-any,
+# и его закрывает пустой linux-firmware-none. Без такого пина apk3 сам
+# выбирает мету по умолчанию — из-за этого корневая ФС и ISO раздувались.
+if grep -qxF "P:linux-firmware" "$APK_DB"; then
+	die "в rootfs попал мета-пакет linux-firmware (должен стоять linux-firmware-none)"
+fi
 
 # --- sanity-проверка: libgallium должен разрешаться musl-линковщиком ---------
 # Хостовый ldd не годится: для musl-бинаря он ищет библиотеки в системе хоста
@@ -245,6 +253,99 @@ fi
 # Файловая страховка: llvm-libs обязан оставить libLLVM.so.* (работает и без root).
 find "$ROOTFS/usr/lib" -maxdepth 1 -name 'libLLVM.so.*' 2>/dev/null | grep -q . ||
 	die "в $ROOTFS/usr/lib нет libLLVM.so.* (llvm23-libs не установлен?)"
+
+# --- модуль прошивок: тяжёлые linux-firmware-* уезжают отдельным squashfs ----
+# Основной rootfs остаётся лёгким (без linux-firmware-*), а компактный набор
+# Wi-Fi/BT/iGPU собирается в отдельный каталог и упаковывается в
+# anty/modules/firmware.squashfs: init монтирует модуль поверх системы при
+# загрузке (см. initramfs init ниже).
+BUILD_MOD="$BUILD_DIR/mod-firmware"
+# Только компактные прошивки: Wi-Fi/BT (intel с iwlwifi, rtw88/rtw89,
+# ath10k/ath11k, brcm, mediatek, realtek) и iGPU (i915, amdgpu). Мета-пакет
+# linux-firmware (105 подпакетов), linux-firmware-nvidia и серверные
+# прошивки в набор не входят — из-за них модуль весил бы сотни мегабайт.
+PKGS_FIRMWARE_CANDIDATES="linux-firmware-intel linux-firmware-iwlwifi \
+	linux-firmware-rtw88 linux-firmware-rtw89 linux-firmware-ath10k \
+	linux-firmware-ath11k linux-firmware-brcm linux-firmware-mediatek \
+	linux-firmware-realtek linux-firmware-i915 linux-firmware-amdgpu"
+# Фильтрация по кэшированным спискам пакетов (build/cache/<ver>/pkgs-*.txt):
+# часть имён в текущей ветке отсутствует — например, iwlwifi-прошивки
+# входят в linux-firmware-intel, отдельного пакета linux-firmware-iwlwifi нет.
+PKGS_FIRMWARE=
+for p in $PKGS_FIRMWARE_CANDIDATES; do
+	if apk_has_pkg "$p"; then
+		PKGS_FIRMWARE="$PKGS_FIRMWARE $p"
+	else
+		log "WARN: пакет $p не найден в репозиториях ($BRANCH) — пропускаем"
+	fi
+done
+PKGS_FIRMWARE=${PKGS_FIRMWARE# }
+[ -n "$PKGS_FIRMWARE" ] || die "ни один пакет прошивок не найден в репозиториях ($BRANCH)"
+log "Сборка модуля прошивок ($BUILD_MOD): $PKGS_FIRMWARE"
+rm -rf "$BUILD_MOD"
+mkdir -p "$BUILD_MOD/etc/apk"
+# apk-tools 3 не создаёт базу от имени non-root без --usermode, а для
+# подписи пакетов нужны ключи — берём их из основного rootfs (minirootfs).
+[ -d "$ROOTFS/etc/apk/keys" ] || die "нет ключей apk в $ROOTFS/etc/apk/keys"
+cp -a "$ROOTFS/etc/apk/keys" "$BUILD_MOD/etc/apk/keys"
+APK_USERMODE=
+if [ "$(id -u)" -ne 0 ]; then
+	APK_USERMODE=--usermode
+fi
+MOD_FW_DB=$BUILD_MOD/lib/apk/db/installed
+apk_missing_fw() {
+	missing_fw=
+	for p in $PKGS_FIRMWARE; do
+		grep -qxF "P:$p" "$MOD_FW_DB" || missing_fw="$missing_fw $p"
+	done
+}
+# Та же схема, что и для основного rootfs: add с перехватом ошибки,
+# затем ретраи по базе apk и жёсткий die, если пакеты так и не встали.
+if ! "$APK" --root "$BUILD_MOD" --initdb $APK_USERMODE --arch "$ARCH" --no-cache \
+	$APK_REPOS add $PKGS_FIRMWARE; then
+	log "WARN: add прошивок вернул ненулевой код — проверяем базу apk"
+fi
+attempt=0
+apk_missing_fw
+while [ -n "$missing_fw" ] && [ "$attempt" -lt 3 ]; do
+	log "WARN: в модуле отсутствуют:$missing_fw — повторяем (попытка $((attempt + 1))/3)"
+	# shellcheck disable=SC2086
+	"$APK" --root "$BUILD_MOD" --initdb $APK_USERMODE --arch "$ARCH" --no-cache \
+		$APK_REPOS add $missing_fw || true
+	apk_missing_fw
+	attempt=$((attempt + 1))
+done
+if [ -n "$missing_fw" ]; then
+	die "apk не установил в модуль:$missing_fw (I/O ошибка при извлечении?)"
+fi
+log "Все пакеты прошивок присутствуют в базе apk модуля"
+# Запрет «лишних» прошивок в модуле: мета linux-firmware (весь каталог,
+# 105 подпакетов) и linux-firmware-nvidia сюда не входят. Поверх кандидатов
+# apk докрутит только дочерние зависимости набора — они заранее известны
+# (intel→dell/hp/lenovo, brcm→cypress/synaptics); остальное = ошибка.
+if grep -qxF "P:linux-firmware" "$MOD_FW_DB"; then
+	die "в модуль попал мета-пакет linux-firmware (ожидался компактный набор)"
+fi
+# Одна строка без переносов: в case-матчинге ниже разделитель — именно
+# пробел, а backslash-newline внутри кавычек оставил бы перед lenovo таб.
+FW_ALLOWED="$PKGS_FIRMWARE linux-firmware-dell linux-firmware-hp linux-firmware-lenovo linux-firmware-cypress linux-firmware-synaptics"
+FW_EXTRA=
+for fw in $(grep '^P:linux-firmware' "$MOD_FW_DB" | cut -d: -f2); do
+	case " $FW_ALLOWED " in
+		*" $fw "*) ;;
+		*) FW_EXTRA="$FW_EXTRA $fw" ;;
+	esac
+done
+if [ -n "$FW_EXTRA" ]; then
+	die "в модуль попали лишние прошивки:$FW_EXTRA (nvidia/серверные в набор не входят)"
+fi
+log "Состав модуля прошивок соответствует компактному набору"
+# Файловая страховка (как у libLLVM): база могла обновиться, а файлы —
+# нет: I/O-сбой при извлечении оставляет запись в базе без данных.
+FW_FILES=$(find "$BUILD_MOD/lib/firmware" -type f 2>/dev/null | wc -l)
+[ "$FW_FILES" -ge 100 ] ||
+	die "в модуле прошивок найдено файлов: $FW_FILES (ожидалось не меньше 100)"
+log "Модуль прошивок готов: $FW_FILES файлов в lib/firmware"
 
 # Проверка обязательных бинарников после установки
 check_bin() {
@@ -279,7 +380,7 @@ mkdir -p "$ROOTFS/etc/apk" "$ROOTFS/etc/network"
 cat > "$ROOTFS/etc/apk/world" <<'EOF'
 alpine-base
 linux-lts
-linux-firmware-nvidia
+linux-firmware-none
 openrc
 alpine-baselayout
 alpine-conf
@@ -315,7 +416,7 @@ newt
 fastfetch
 iwd
 EOF
-# pipewire/pamixer/firmware — только реально доступные в репозиториях пакеты.
+# pipewire/pamixer — только реально доступные в репозиториях пакеты.
 for p in $OPTIONAL_PKGS; do
 	printf '%s\n' "$p" >> "$ROOTFS/etc/apk/world"
 done
@@ -351,6 +452,8 @@ cp -a "$LINUXDIR/lib/modules/$KVER" "$ROOTFS/lib/modules/$KVER"
 # Если брать модули из готового initramfs Alpine, в нём нет isofs/sr_mod.
 # Поэтому берём модули из того же пакета, что и ядро, и раскладываем их
 # в порядке зависимостей (по modules.dep) — insmod из busybox справится без kmod.
+# dm-mod обязателен для Ventoy: тот отдаёт содержимое ISO как /dev/dm-*,
+# mmc_block+sdhci — чтобы initramfs увидел карт-ридеры (/dev/mmcblk*).
 log "Подбор модулей ядра для initramfs ($KVER)..."
 MODSRC="$LINUXDIR/lib/modules/$KVER"
 MODDEP="$MODSRC/modules.dep"
@@ -376,6 +479,12 @@ for seed in \
 	kernel/drivers/ata/libata.ko.gz \
 	kernel/drivers/ata/ata_piix.ko.gz \
 	kernel/drivers/block/loop.ko.gz \
+	kernel/drivers/md/dm-mod.ko.gz \
+	kernel/drivers/mmc/core/mmc_block.ko.gz \
+	kernel/drivers/mmc/host/sdhci.ko.gz \
+	kernel/drivers/mmc/host/sdhci-pci.ko.gz \
+	kernel/drivers/mmc/host/sdhci-acpi.ko.gz \
+	kernel/drivers/mmc/host/rtsx_pci_sdmmc.ko.gz \
 	kernel/fs/isofs/isofs.ko.gz \
 	kernel/fs/squashfs/squashfs.ko.gz \
 	kernel/fs/overlayfs/overlay.ko.gz \
@@ -430,9 +539,9 @@ cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="anty"
 ID=anty
 ID_LIKE=alpine
-PRETTY_NAME="anty 0.2"
-VERSION="0.2"
-VERSION_ID="0.2"
+PRETTY_NAME="anty 0.3"
+VERSION="0.3"
+VERSION_ID="0.3"
 EOF
 
 printf 'anty\n' > "$ROOTFS/etc/hostname"
@@ -970,6 +1079,8 @@ chmod +x "$ROOTFS/usr/local/bin/anty-screenshot"
 cat > "$ROOTFS/usr/local/bin/anty-install" <<'INSTALL'
 #!/bin/sh
 # anty-install — консольный TUI-установщик anty (POSIX shell + whiptail).
+# Интерфейс локализован: язык выбирается на первом экране (en — по
+# умолчанию, ru), все пользовательские строки живут в словаре set_lang().
 set -eu
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -996,13 +1107,260 @@ label=white,black
 '
 
 LOGO_FILE=/etc/motd
-BACKTITLE="anty 0.2 installer"
 
-errbox() { whiptail --backtitle "$BACKTITLE" --title "Ошибка" --msgbox "$1" 22 78 || true; }
+# --- словарь интерфейса -----------------------------------------------------
+# Все пользовательские строки установщика. Шаблоны с %s раскрываются
+# printf'ом в месте вызова. set_lang вызывается до первого диалога:
+# en — язык по умолчанию, затем пользователь выбирает язык на стартовом
+# экране (он двуязычный и в словаре не нуждается).
+set_lang() {
+	case "$1" in
+	ru)
+		L_BACKTITLE="anty 0.3 установщик"
+		L_ERR_TITLE="Ошибка"
+		L_NEED_CMD="Не найдена команда: %s"
+		L_ROOT_REQ="anty-install: нужен root (doas/sudo не найден)"
+
+		L_WELCOME='Добро пожаловать в anty 0.3!
+
+anty — сверхлёгкий дистрибутив на базе Alpine Linux,
+созданный для скорости, ясности и малого потребления памяти.
+
+  * Инициализация OpenRC: без systemd и тяжёлых демонов
+  * Sway на Wayland с терминалом foot
+  * Менее 150 МБ RAM в обычной работе
+  * Строгие монохромные темы GTK3 / GTK4
+  * Аудио PipeWire и прошивки Wi-Fi
+  * Alt+Space переключает раскладку клавиатуры
+  * Print мгновенно делает скриншот
+
+ВНИМАНИЕ: выбранный диск будет
+полностью стёрт. Все данные потеряны.
+
+Да — начать установку, Нет — выйти.'
+
+		L_T_USER="Учётная запись"
+		L_P_USER="Имя пользователя:"
+		L_BAD_USER="Недопустимое имя пользователя: %s"
+		L_T_HOST="Имя компьютера"
+		L_P_HOST="Имя компьютера (латиница, цифры, дефис):"
+		L_BAD_HOST="Недопустимое имя хоста: %s"
+		L_HOST_LEN="Имя хоста длиннее 63 символов."
+
+		L_T_PASS="Пароль"
+		L_P_PASS="Пароль для %s:"
+		L_PASS_EMPTY="Пароль не может быть пустым."
+		L_P_PASS2="Повторите пароль:"
+		L_PASS_DIFF="Пароли не совпадают."
+
+		L_T_TZ="Часовой пояс"
+		L_P_TZ="Выберите часовой пояс:"
+		L_TZ_MOSCOW="Москва"
+		L_TZ_BERLIN="Берлин"
+		L_TZ_NY="Нью-Йорк"
+		L_TZ_MANUAL="Ввести вручную"
+		L_P_TZ_MANUAL="Введите часовой пояс (например, Asia/Yekaterinburg):"
+		L_BAD_TZ="Недопустимый часовой пояс: %s"
+		L_TZ_NOTFOUND="Не найден часовой пояс: %s (пример: Asia/Yekaterinburg)"
+
+		L_T_KB="Раскладка клавиатуры"
+		L_P_KB="Выберите раскладку клавиатуры для устанавливаемой системы:"
+		L_KB_US="Английская (US)"
+		L_KB_US_RU="Английская / Русская"
+		L_KB_US_DE="Английская / Немецкая"
+		L_KB_US_FR="Английская / Французская"
+		L_KB_US_ES="Английская / Испанская"
+		L_KB_US_UA="Английская / Украинская"
+		L_KB_CUSTOM="Вручную..."
+		L_BACK_ITEM="Назад (предыдущий шаг)"
+		L_P_KB_CUSTOM="Введите XKB-код раскладки (например, us,ru):"
+		L_BAD_KB="Недопустимый код раскладки: %s"
+
+		L_T_DISK="Выбор диска"
+		L_P_DISK="Выберите целевой диск (ВСЕ ДАННЫЕ БУДУТ УДАЛЕНЫ):"
+		L_LIVE_EXCL="Live-носитель %s исключён из списка."
+		L_LIVE_UNKNOWN="Не удалось определить Live-носитель — проверьте выбор."
+		L_NO_DISKS="Не найдено подходящих дисков для установки."
+		L_T_MODE="Разметка диска"
+		L_P_MODE="Как разметить диск %s:\n\n1. Auto — GPT: EFI 512M FAT32 + ext4 (остаток)\n2. Manual — вручную через cfdisk"
+		L_MODE_AUTO="Auto (GPT + UEFI)"
+		L_MODE_MANUAL="Manual (cfdisk)"
+		L_T_MANUAL="Ручная разметка"
+		L_P_MANUAL="Разметка диска %s будет изменена.\n\nВ cfdisk создайте раздел EFI (тип EFI System, ~512M) и корневой раздел (Linux filesystem), затем выберите Write и Quit.\n\nПосле выхода выберите оба раздела в списках."
+		L_NO_PARTS="На диске %s не найдено разделов — повторите разметку."
+		L_T_EFI="Раздел EFI"
+		L_P_EFI="Выберите раздел для EFI (будет отформатирован в FAT32):"
+		L_NO_ROOT2="Нужен второй раздел для корня — повторите разметку."
+		L_T_ROOT="Корневой раздел"
+		L_P_ROOT="Выберите корневой раздел (будет отформатирован в ext4):"
+		L_FS_EMPTY="пусто"
+
+		L_T_SUMMARY="Сводка и установка"
+		L_SUMMARY='Проверьте параметры:
+
+  Диск:         %s
+  Разметка:     %s
+  EFI:          %s
+  Root:         %s
+  Имя хоста:    %s
+  Часовой пояс: %s
+  Пользователь: %s
+  Раскладка:    %s
+
+ВНИМАНИЕ: данные на %s будут уничтожены!'
+		L_INSTALL_DESC="Установить anty на %s"
+		L_BACK_DESC="Назад — изменить параметры"
+		L_T_CONFIRM="Подтверждение"
+		L_CONFIRM="Диск %s (%s) будет полностью отформатирован.\n\nВсе данные будут потеряны. Продолжить?"
+
+		L_NO_VMLINUZ="не найден /boot/vmlinuz-lts"
+		L_T_COPY="Копирование системы"
+		L_COPY_GAUGE="Копирование корневой ФС на %s..."
+		L_COPY_ERR="ошибка копирования корневой ФС (см. %s)"
+		L_MOD_ERR="ошибка копирования модулей из /mnt/modules (см. %s)"
+		L_NO_BUSYBOX="копирование системы: отсутствует /bin/busybox"
+		L_NO_INIT="копирование системы: отсутствует /sbin/init"
+		L_NO_SWAY="копирование системы: отсутствует /usr/bin/sway"
+		L_NO_EFI_PART="не появился раздел EFI %s"
+		L_NO_ROOT_PART="не появился root-раздел %s"
+		L_NO_MODULES="не найдены модули ядра в %s"
+		L_NO_EFI_UUID="не удалось получить UUID раздела EFI"
+		L_NO_ROOT_UUID="не удалось получить UUID root-раздела"
+		L_NO_INITRAMFS="mkinitfs не создал /boot/initramfs-lts"
+		L_NO_GRUBCFG="grub-mkconfig не создал /boot/grub/grub.cfg"
+		L_KB_APPLY_ERR="не удалось применить раскладку клавиатуры в %s"
+		L_INSTALL_ERR="Установка anty завершилась с ошибкой (код %s).\n\nПоследние 15 строк %s:\n\n%s"
+		L_T_DONE="Готово"
+		L_DONE="Установка anty 0.3 завершена.\n\nПерезагрузить систему сейчас?"
+		;;
+	*)
+		L_BACKTITLE="anty 0.3 installer"
+		L_ERR_TITLE="Error"
+		L_NEED_CMD="Command not found: %s"
+		L_ROOT_REQ="anty-install: root required (doas/sudo not found)"
+
+		L_WELCOME='Welcome to anty 0.3!
+
+anty is an ultra-light Alpine Linux distro,
+built for speed, clarity and low memory use.
+
+  * OpenRC init: no systemd or heavy daemons
+  * Sway on Wayland with the foot terminal
+  * Under 150 MB RAM in everyday use
+  * Strict monochrome GTK3 / GTK4 themes
+  * PipeWire audio and Wi-Fi firmware
+  * Alt+Space switches the keyboard layout
+  * Print takes a screenshot instantly
+
+WARNING: the selected disk will be
+completely erased. All data is lost.
+
+Yes — start the install, No — quit.'
+
+		L_T_USER="User Account"
+		L_P_USER="Username:"
+		L_BAD_USER="Invalid username: %s"
+		L_T_HOST="System Hostname"
+		L_P_HOST="Hostname (letters, digits, hyphen):"
+		L_BAD_HOST="Invalid hostname: %s"
+		L_HOST_LEN="Hostname longer than 63 characters."
+
+		L_T_PASS="Password"
+		L_P_PASS="Password for %s:"
+		L_PASS_EMPTY="Password cannot be empty."
+		L_P_PASS2="Repeat password:"
+		L_PASS_DIFF="Passwords do not match."
+
+		L_T_TZ="Timezone"
+		L_P_TZ="Select a timezone:"
+		L_TZ_MOSCOW="Moscow"
+		L_TZ_BERLIN="Berlin"
+		L_TZ_NY="New York"
+		L_TZ_MANUAL="Enter manually"
+		L_P_TZ_MANUAL="Enter a timezone (e.g. Asia/Yekaterinburg):"
+		L_BAD_TZ="Invalid timezone: %s"
+		L_TZ_NOTFOUND="Timezone not found: %s (example: Asia/Yekaterinburg)"
+
+		L_T_KB="Keyboard Layout"
+		L_P_KB="Select the keyboard layout for the installed system:"
+		L_KB_US="English (US)"
+		L_KB_US_RU="English / Russian"
+		L_KB_US_DE="English / German"
+		L_KB_US_FR="English / French"
+		L_KB_US_ES="English / Spanish"
+		L_KB_US_UA="English / Ukrainian"
+		L_KB_CUSTOM="Custom..."
+		L_BACK_ITEM="Back (previous step)"
+		L_P_KB_CUSTOM="Enter an XKB layout code (e.g. us,ru):"
+		L_BAD_KB="Invalid layout code: %s"
+
+		L_T_DISK="Select Disk"
+		L_P_DISK="Choose the target disk (ALL DATA WILL BE ERASED):"
+		L_LIVE_EXCL="Live medium %s is excluded from the list."
+		L_LIVE_UNKNOWN="Could not detect the live medium — check your selection."
+		L_NO_DISKS="No suitable disks found for installation."
+		L_T_MODE="Partitioning"
+		L_P_MODE="How to partition %s:\n\n1. Auto — GPT: EFI 512M FAT32 + ext4 (the rest)\n2. Manual — via cfdisk"
+		L_MODE_AUTO="Auto (GPT + UEFI)"
+		L_MODE_MANUAL="Manual (cfdisk)"
+		L_T_MANUAL="Manual Partitioning"
+		L_P_MANUAL="The disk %s will be repartitioned.\n\nIn cfdisk create an EFI partition (type EFI System, ~512M) and a root partition (Linux filesystem), then choose Write and Quit.\n\nAfterwards pick both partitions in the lists."
+		L_NO_PARTS="No partitions found on %s — redo the partitioning."
+		L_T_EFI="EFI Partition"
+		L_P_EFI="Select the EFI partition (will be formatted as FAT32):"
+		L_NO_ROOT2="A second partition is needed for root — redo the partitioning."
+		L_T_ROOT="Root Partition"
+		L_P_ROOT="Select the root partition (will be formatted as ext4):"
+		L_FS_EMPTY="empty"
+
+		L_T_SUMMARY="Summary & Install"
+		L_SUMMARY='Check the settings:
+
+  Disk:         %s
+  Partitioning: %s
+  EFI:          %s
+  Root:         %s
+  Hostname:     %s
+  Timezone:     %s
+  User:         %s
+  Keyboard:     %s
+
+WARNING: all data on %s will be destroyed!'
+		L_INSTALL_DESC="Install anty on %s"
+		L_BACK_DESC="Back — change settings"
+		L_T_CONFIRM="Confirmation"
+		L_CONFIRM="%s (%s) will be completely formatted.\n\nAll data will be lost. Continue?"
+
+		L_NO_VMLINUZ="/boot/vmlinuz-lts not found"
+		L_T_COPY="Copying System"
+		L_COPY_GAUGE="Copying the root filesystem to %s..."
+		L_COPY_ERR="root filesystem copy failed (see %s)"
+		L_MOD_ERR="module copy from /mnt/modules failed (see %s)"
+		L_NO_BUSYBOX="copy: /bin/busybox missing"
+		L_NO_INIT="copy: /sbin/init missing"
+		L_NO_SWAY="copy: /usr/bin/sway missing"
+		L_NO_EFI_PART="EFI partition %s did not appear"
+		L_NO_ROOT_PART="root partition %s did not appear"
+		L_NO_MODULES="kernel modules not found in %s"
+		L_NO_EFI_UUID="could not get the UUID of the EFI partition"
+		L_NO_ROOT_UUID="could not get the UUID of the root partition"
+		L_NO_INITRAMFS="mkinitfs did not create /boot/initramfs-lts"
+		L_NO_GRUBCFG="grub-mkconfig did not create /boot/grub/grub.cfg"
+		L_KB_APPLY_ERR="failed to apply the keyboard layout in %s"
+		L_INSTALL_ERR="Installation failed (code %s).\n\nLast 15 lines of %s:\n\n%s"
+		L_T_DONE="Done"
+		L_DONE="anty 0.3 installation complete.\n\nReboot the system now?"
+		;;
+	esac
+}
+set_lang en
+BACKTITLE=$L_BACKTITLE
+
+errbox() { whiptail --backtitle "$BACKTITLE" --title "$L_ERR_TITLE" --msgbox "$1" 22 78 || true; }
 die() { errbox "$1"; exit 1; }
 
 need_cmd() {
-	command -v "$1" >/dev/null 2>&1 || die "Не найдена команда: $1"
+	command -v "$1" >/dev/null 2>&1 || die "$(printf "$L_NEED_CMD" "$1")"
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -1011,12 +1369,25 @@ if [ "$(id -u)" -ne 0 ]; then
 	elif command -v sudo >/dev/null 2>&1; then
 		exec sudo "$0" "$@"
 	else
-		echo "anty-install: нужен root (doas/sudo не найден)" >&2
+		echo "$L_ROOT_REQ" >&2
 		exit 1
 	fi
 fi
 
 need_cmd whiptail
+
+# --- выбор языка: самый первый экран, до приветствия ------------------------
+# Строки этого экрана двуязычные — словарь ещё не выбран.
+LANG_CHOICE=$(whiptail --backtitle "anty 0.3 installer / anty 0.3 установщик" \
+	--title "Language / Язык" \
+	--menu "Select the interface language / Выберите язык интерфейса:" \
+	12 64 2 \
+	"en" "English" \
+	"ru" "Русский" \
+	3>&1 1>&2 2>&3) || LANG_CHOICE=en
+set_lang "$LANG_CHOICE"
+BACKTITLE=$L_BACKTITLE
+
 need_cmd lsblk
 need_cmd setup-disk
 need_cmd mktemp
@@ -1033,25 +1404,7 @@ fi
 LOGO_TMP=$(mktemp "${TMPDIR:-/tmp}/anty-logo.XXXXXX")
 RIGHT_TMP=$(mktemp "${TMPDIR:-/tmp}/anty-welcome.XXXXXX")
 printf '%s\n' "$LOGO_TEXT" > "$LOGO_TMP"
-cat > "$RIGHT_TMP" <<'WELCOME'
-Welcome to anty 0.2!
-
-anty is an ultra-light Alpine Linux distro,
-built for speed, clarity and low memory use.
-
-  * OpenRC init: no systemd or heavy daemons
-  * Sway on Wayland with the foot terminal
-  * Under 150 MB RAM in everyday use
-  * Strict monochrome GTK3 / GTK4 themes
-  * PipeWire audio and Wi-Fi firmware
-  * Alt+Space toggles US / RU layout
-  * Print takes a screenshot instantly
-
-WARNING: the selected disk will be
-completely erased. All data is lost.
-
-Yes — start the install, No — quit.
-WELCOME
+printf '%s\n' "$L_WELCOME" > "$RIGHT_TMP"
 WELCOME_BODY=$(awk '
 	FNR == NR { logo[FNR] = $0; if (FNR > n) n = FNR; next }
 	{ right[FNR] = $0; if (FNR > m) m = FNR }
@@ -1075,10 +1428,10 @@ WELCOME_BODY=$(awk '
 ' "$LOGO_TMP" "$RIGHT_TMP")
 rm -f "$LOGO_TMP" "$RIGHT_TMP"
 
-# --- мастер установки: шаги 1..6 --------------------------------------------
+# --- мастер установки: шаги 1..7 --------------------------------------------
 # STEP — состояние конечного автомата. Кнопка отмены ведёт на предыдущий
-# шаг (в шаге 1 — выход), прогресс виден в --backtitle "Step X/6".
-TOTAL_STEPS=6
+# шаг (в шаге 1 — выход), прогресс виден в --backtitle "Step X/7".
+TOTAL_STEPS=7
 STEP=1
 DO_INSTALL=0
 DISK=
@@ -1090,9 +1443,10 @@ TIMEZONE=
 USERNAME=
 PASS1=
 PASS2=
+XKB_LAYOUT=
 
 while :; do
-	BACKTITLE="anty 0.2 installer — Step $STEP/$TOTAL_STEPS"
+	BACKTITLE="$L_BACKTITLE — Step $STEP/$TOTAL_STEPS"
 	case "$STEP" in
 	1) # Приветствие: логотип слева, описание справа.
 		if whiptail --backtitle "$BACKTITLE" --title "anty" \
@@ -1109,15 +1463,15 @@ while :; do
 			case "$sub" in
 			1)
 				if ! USERNAME=$(whiptail --backtitle "$BACKTITLE" \
-					--title "User Account" \
-					--inputbox "Имя пользователя:" 10 60 "anty" \
+					--title "$L_T_USER" \
+					--inputbox "$L_P_USER" 10 60 "anty" \
 					3>&1 1>&2 2>&3); then
 					STEP=1
 					break
 				fi
 				case "$USERNAME" in
 				''|*[!a-z0-9_-]*|[!a-z_]*)
-					errbox "Недопустимое имя пользователя: $USERNAME"
+					errbox "$(printf "$L_BAD_USER" "$USERNAME")"
 					continue
 					;;
 				esac
@@ -1125,20 +1479,20 @@ while :; do
 				;;
 			2)
 				if ! TARGET_HOSTNAME=$(whiptail --backtitle "$BACKTITLE" \
-					--title "System Hostname" \
-					--inputbox "Имя компьютера (латиница, цифры, дефис):" \
+					--title "$L_T_HOST" \
+					--inputbox "$L_P_HOST" \
 					10 64 "anty" 3>&1 1>&2 2>&3); then
 					sub=1
 					continue
 				fi
 				case "$TARGET_HOSTNAME" in
 				''|*[!a-zA-Z0-9-]*|-*|*-)
-					errbox "Недопустимое имя хоста: $TARGET_HOSTNAME"
+					errbox "$(printf "$L_BAD_HOST" "$TARGET_HOSTNAME")"
 					continue
 					;;
 				esac
 				if [ "${#TARGET_HOSTNAME}" -gt 63 ]; then
-					errbox "Имя хоста длиннее 63 символов."
+					errbox "$L_HOST_LEN"
 					continue
 				fi
 				STEP=3
@@ -1153,28 +1507,28 @@ while :; do
 			case "$sub" in
 			1)
 				if ! PASS1=$(whiptail --backtitle "$BACKTITLE" \
-					--title "Пароль" \
-					--passwordbox "Пароль для $USERNAME:" 10 60 \
+					--title "$L_T_PASS" \
+					--passwordbox "$(printf "$L_P_PASS" "$USERNAME")" 10 60 \
 					3>&1 1>&2 2>&3); then
 					STEP=2
 					break
 				fi
 				if [ -z "$PASS1" ]; then
-					errbox "Пароль не может быть пустым."
+					errbox "$L_PASS_EMPTY"
 					continue
 				fi
 				sub=2
 				;;
 			2)
 				if ! PASS2=$(whiptail --backtitle "$BACKTITLE" \
-					--title "Пароль" \
-					--passwordbox "Повторите пароль:" 10 60 \
+					--title "$L_T_PASS" \
+					--passwordbox "$L_P_PASS2" 10 60 \
 					3>&1 1>&2 2>&3); then
 					sub=1
 					continue
 				fi
 				if [ "$PASS1" != "$PASS2" ]; then
-					errbox "Пароли не совпадают."
+					errbox "$L_PASS_DIFF"
 					sub=1
 					continue
 				fi
@@ -1190,13 +1544,13 @@ while :; do
 			case "$sub" in
 			1)
 				TZ_CHOICE=$(whiptail --backtitle "$BACKTITLE" \
-					--title "Часовой пояс" \
-					--menu "Выберите часовой пояс:" 18 72 8 \
+					--title "$L_T_TZ" \
+					--menu "$L_P_TZ" 18 72 8 \
 					"UTC" "UTC" \
-					"Europe/Moscow" "Москва" \
-					"Europe/Berlin" "Берлин" \
-					"America/New_York" "Нью-Йорк" \
-					"manual" "Ввести вручную" \
+					"Europe/Moscow" "$L_TZ_MOSCOW" \
+					"Europe/Berlin" "$L_TZ_BERLIN" \
+					"America/New_York" "$L_TZ_NY" \
+					"manual" "$L_TZ_MANUAL" \
 					3>&1 1>&2 2>&3) || {
 					STEP=3
 					break
@@ -1209,8 +1563,8 @@ while :; do
 				;;
 			2)
 				if ! TIMEZONE=$(whiptail --backtitle "$BACKTITLE" \
-					--title "Часовой пояс" \
-					--inputbox "Введите часовой пояс (например, Asia/Yekaterinburg):" \
+					--title "$L_T_TZ" \
+					--inputbox "$L_P_TZ_MANUAL" \
 					10 70 "" 3>&1 1>&2 2>&3); then
 					sub=1
 					continue
@@ -1219,19 +1573,78 @@ while :; do
 			esac
 			case "$TIMEZONE" in
 			''|/*|*..*)
-				errbox "Недопустимый часовой пояс: $TIMEZONE"
+				errbox "$(printf "$L_BAD_TZ" "$TIMEZONE")"
 				continue
 				;;
 			esac
 			if [ ! -f "/usr/share/zoneinfo/$TIMEZONE" ]; then
-				errbox "Не найден часовой пояс: $TIMEZONE (пример: Asia/Yekaterinburg)"
+				errbox "$(printf "$L_TZ_NOTFOUND" "$TIMEZONE")"
 				continue
 			fi
 			STEP=5
 			break
 		done
 		;;
-	5) # Диск и разметка; Live-носитель в список не попадает.
+	5) # Раскладка клавиатуры устанавливаемой системы.
+		# Выбранная раскладка подменит us,ru в конфиге Sway установленной
+		# системы (см. блок «раскладка клавиатуры» в теле установки).
+		sub=1
+		while :; do
+			case "$sub" in
+			1)
+				KB_CHOICE=$(whiptail --backtitle "$BACKTITLE" \
+					--title "$L_T_KB" \
+					--menu "$L_P_KB" 18 72 8 \
+					"us" "$L_KB_US" \
+					"us,ru" "$L_KB_US_RU" \
+					"us,de" "$L_KB_US_DE" \
+					"us,fr" "$L_KB_US_FR" \
+					"us,es" "$L_KB_US_ES" \
+					"us,ua" "$L_KB_US_UA" \
+					"custom" "$L_KB_CUSTOM" \
+					"back" "$L_BACK_ITEM" \
+					3>&1 1>&2 2>&3) || {
+					STEP=4
+					break
+				}
+				case "$KB_CHOICE" in
+				back)
+					STEP=4
+					break
+					;;
+				custom)
+					sub=2
+					;;
+				*)
+					XKB_LAYOUT=$KB_CHOICE
+					STEP=6
+					break
+					;;
+				esac
+				;;
+			2)
+				if ! XKB_LAYOUT=$(whiptail --backtitle "$BACKTITLE" \
+					--title "$L_T_KB" \
+					--inputbox "$L_P_KB_CUSTOM" 10 64 "" \
+					3>&1 1>&2 2>&3); then
+					sub=1
+					continue
+				fi
+				# XKB-код попадает в sed-подмену конфига Sway, поэтому
+				# допускаются только буквы, цифры, запятая, _ и -.
+				case "$XKB_LAYOUT" in
+				''|,*|*,|*,,*|*[!A-Za-z0-9_,-]*)
+					errbox "$(printf "$L_BAD_KB" "$XKB_LAYOUT")"
+					continue
+					;;
+				esac
+				STEP=6
+				break
+				;;
+			esac
+		done
+		;;
+	6) # Диск и разметка; Live-носитель в список не попадает.
 		# --- определение Live-носителя -------------------------------------
 		# Корень Live-системы — overlay, поэтому ищем исходный ISO/squashfs,
 		# смонтированный в /media/cdrom. Диск этого носителя нельзя
@@ -1244,8 +1657,9 @@ while :; do
 			LIVE_SOURCE=$(findmnt -n -o SOURCE /media/cdrom 2>/dev/null || true)
 		fi
 		if [ -z "$LIVE_SOURCE" ] && command -v blkid >/dev/null 2>&1; then
-			# Запасной вариант: ISO имеет метку ANTY (или ANTY_ISO).
-			for live_label in ANTY ANTY_ISO; do
+			# Запасной вариант: ISO имеет метку ANTY (ANTY_ISO) либо
+			# ISOIMAGE — такую ставит grub-mkrescue для гибридного ISO.
+			for live_label in ANTY ANTY_ISO ISOIMAGE; do
 				LIVE_SOURCE=$(blkid -L "$live_label" 2>/dev/null | head -n 1 || true)
 				if [ -n "$LIVE_SOURCE" ]; then
 					break
@@ -1314,13 +1728,13 @@ while :; do
 $(lsblk -d -p -n -b -o NAME,SIZE,MODEL)
 DISKS
 
-		[ -n "$DISK_ITEMS" ] || die "Не найдено подходящих дисков для установки."
+		[ -n "$DISK_ITEMS" ] || die "$L_NO_DISKS"
 
-		DISK_PROMPT="Выберите целевой диск (ВСЕ ДАННЫЕ БУДУТ УДАЛЕНЫ):"
+		DISK_PROMPT=$L_P_DISK
 		if [ -n "$LIVE_DISK" ]; then
-			DISK_PROMPT="Live-носитель $LIVE_DISK исключён из списка.\n\n$DISK_PROMPT"
+			DISK_PROMPT="$(printf "$L_LIVE_EXCL" "$LIVE_DISK")\n\n$DISK_PROMPT"
 		else
-			DISK_PROMPT="Не удалось определить Live-носитель — проверьте выбор.\n\n$DISK_PROMPT"
+			DISK_PROMPT="$L_LIVE_UNKNOWN\n\n$DISK_PROMPT"
 		fi
 
 		# Меню разделов диска для ручной разметки (смонтированные не предлагаем).
@@ -1344,7 +1758,7 @@ DISKS
 					'$1 == p { found = 1 } END { exit !found }' /proc/mounts; then
 					continue
 				fi
-				[ -n "$pfs" ] || pfs="пусто"
+				[ -n "$pfs" ] || pfs="$L_FS_EMPTY"
 				items="${items} ${pname} \"${psize} ${pfs}\""
 			done <<PARTS
 $(lsblk -p -l -n -o NAME,SIZE,TYPE,FSTYPE "$DISK")
@@ -1358,20 +1772,20 @@ PARTS
 			case "$sub" in
 			1)
 				# shellcheck disable=SC2086
-				DISK=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"Выбор диска"' \
+				DISK=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"$L_T_DISK"' \
 					--menu '"$DISK_PROMPT"' 18 76 8 $DISK_ITEMS 3>&1 1>&2 2>&3) || {
-					STEP=4
+					STEP=5
 					break
 				}
 				sub=2
 				;;
 			2) # Режим разметки.
-				MODE_PROMPT="Как разметить диск $DISK:\n\n1. Auto — GPT: EFI 512M FAT32 + ext4 (остаток)\n2. Manual — вручную через cfdisk"
+				MODE_PROMPT=$(printf "$L_P_MODE" "$DISK")
 				MODE_CHOICE=$(whiptail --backtitle "$BACKTITLE" \
-					--title "Разметка диска" \
+					--title "$L_T_MODE" \
 					--menu "$MODE_PROMPT" 16 74 2 \
-					"auto" "Auto (GPT + UEFI)" \
-					"manual" "Manual (cfdisk)" \
+					"auto" "$L_MODE_AUTO" \
+					"manual" "$L_MODE_MANUAL" \
 					3>&1 1>&2 2>&3) || {
 					sub=1
 					continue
@@ -1391,14 +1805,14 @@ PARTS
 					PART2="${DISK}2"
 					;;
 				esac
-				STEP=6
+				STEP=7
 				break
 				;;
 			3) # Ручная разметка: cfdisk, затем выбор разделов.
 				need_cmd cfdisk
-				MANUAL_PROMPT="Разметка диска $DISK будет изменена.\n\nВ cfdisk создайте раздел EFI (тип EFI System, ~512M) и корневой раздел (Linux filesystem), затем выберите Write и Quit.\n\nПосле выхода выберите оба раздела в списках."
+				MANUAL_PROMPT=$(printf "$L_P_MANUAL" "$DISK")
 				if ! whiptail --backtitle "$BACKTITLE" \
-					--title "Ручная разметка" \
+					--title "$L_T_MANUAL" \
 					--yesno "$MANUAL_PROMPT" 18 76; then
 					sub=2
 					continue
@@ -1409,15 +1823,15 @@ PARTS
 				fi
 				PART_ITEMS=$(part_menu_items "")
 				if [ -z "$PART_ITEMS" ]; then
-					errbox "На диске $DISK не найдено разделов — повторите разметку."
+					errbox "$(printf "$L_NO_PARTS" "$DISK")"
 					continue
 				fi
 				sub=4
 				;;
 			4) # Раздел EFI.
-				EFI_PROMPT="Выберите раздел для EFI (будет отформатирован в FAT32):"
+				EFI_PROMPT=$L_P_EFI
 				# shellcheck disable=SC2086
-				EFI_PART=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"Раздел EFI"' \
+				EFI_PART=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"$L_T_EFI"' \
 					--menu '"$EFI_PROMPT"' 16 72 6 $PART_ITEMS 3>&1 1>&2 2>&3) || {
 					sub=3
 					continue
@@ -1427,12 +1841,12 @@ PARTS
 			5) # Корневой раздел.
 				ROOT_ITEMS=$(part_menu_items "$EFI_PART")
 				if [ -z "$ROOT_ITEMS" ]; then
-					errbox "Нужен второй раздел для корня — повторите разметку."
+					errbox "$L_NO_ROOT2"
 					sub=3
 					continue
 				fi
-				ROOT_PROMPT="Выберите корневой раздел (будет отформатирован в ext4):"
-				ROOT_PART=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"Корневой раздел"' \
+				ROOT_PROMPT=$L_P_ROOT
+				ROOT_PART=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"$L_T_ROOT"' \
 					--menu '"$ROOT_PROMPT"' 16 72 6 $ROOT_ITEMS 3>&1 1>&2 2>&3) || {
 					sub=4
 					continue
@@ -1440,32 +1854,33 @@ PARTS
 				MODE=manual
 				PART1=$EFI_PART
 				PART2=$ROOT_PART
-				STEP=6
+				STEP=7
 				break
 				;;
 			esac
 		done
 		;;
-	6) # Сводка: <Install> или <Back>.
+	7) # Сводка: <Install> или <Back>.
 		case "$MODE" in
-		auto) MODE_LABEL="Auto (GPT + UEFI)" ;;
-		*) MODE_LABEL="Manual (cfdisk)" ;;
+		auto) MODE_LABEL=$L_MODE_AUTO ;;
+		*) MODE_LABEL=$L_MODE_MANUAL ;;
 		esac
-		SUMMARY="Проверьте параметры:\n\n  Диск:         $DISK\n  Разметка:     $MODE_LABEL\n  EFI:          $PART1\n  Root:         $PART2\n  Имя хоста:    $TARGET_HOSTNAME\n  Часовой пояс: $TIMEZONE\n  Пользователь: $USERNAME\n\nВНИМАНИЕ: данные на $DISK будут уничтожены!"
-		CHOICE=$(whiptail --backtitle "$BACKTITLE" --title "Сводка и установка" \
+		SUMMARY=$(printf "$L_SUMMARY" "$DISK" "$MODE_LABEL" "$PART1" "$PART2" \
+			"$TARGET_HOSTNAME" "$TIMEZONE" "$USERNAME" "$XKB_LAYOUT" "$DISK")
+		CHOICE=$(whiptail --backtitle "$BACKTITLE" --title "$L_T_SUMMARY" \
 			--menu "$SUMMARY" 22 76 2 \
-			"Install" "Установить anty на $DISK" \
-			"Back" "Назад — изменить параметры" \
+			"Install" "$(printf "$L_INSTALL_DESC" "$DISK")" \
+			"Back" "$L_BACK_DESC" \
 			3>&1 1>&2 2>&3) || {
-			STEP=5
+			STEP=6
 			continue
 		}
 		if [ "$CHOICE" != Install ]; then
-			STEP=5
+			STEP=6
 			continue
 		fi
-		CONFIRM_PROMPT="Диск $DISK ($MODE_LABEL) будет полностью отформатирован.\n\nВсе данные будут потеряны. Продолжить?"
-		if ! whiptail --backtitle "$BACKTITLE" --title "Подтверждение" \
+		CONFIRM_PROMPT=$(printf "$L_CONFIRM" "$DISK" "$MODE_LABEL")
+		if ! whiptail --backtitle "$BACKTITLE" --title "$L_T_CONFIRM" \
 			--yesno "$CONFIRM_PROMPT" 12 72; then
 			continue
 		fi
@@ -1485,7 +1900,7 @@ for tool in parted mkfs.vfat mkfs.ext4 blkid tar chroot adduser addgroup chpassw
 	id rc-update mount umount mkinitfs grub-install grub-mkconfig find sort tail du; do
 	need_cmd "$tool"
 done
-[ -f /boot/vmlinuz-lts ] || die "не найден /boot/vmlinuz-lts"
+[ -f /boot/vmlinuz-lts ] || die "$L_NO_VMLINUZ"
 
 TARGET=/mnt/target
 LOG_FILE=/tmp/anty-install.log
@@ -1512,11 +1927,8 @@ on_exit() {
 	cleanup 2>/dev/null || true
 	if [ "$rc" -ne 0 ]; then
 		SETUP_TAIL=$(tail -n 15 "$LOG_FILE" 2>/dev/null || true)
-		errbox "Установка anty завершилась с ошибкой (код $rc).
-
-Последние 15 строк $LOG_FILE:
-
-$SETUP_TAIL" 2>/dev/null || true
+		errbox "$(printf "$L_INSTALL_ERR" "$rc" "$LOG_FILE" "$SETUP_TAIL")" \
+			2>/dev/null || true
 	fi
 	exit "$rc"
 }
@@ -1553,8 +1965,8 @@ if [ "$MODE" = auto ]; then
 	done
 	command -v udevadm >/dev/null 2>&1 && udevadm settle || true
 fi
-[ -b "$PART1" ] || die "не появился раздел EFI $PART1"
-[ -b "$PART2" ] || die "не появился root-раздел $PART2"
+[ -b "$PART1" ] || die "$(printf "$L_NO_EFI_PART" "$PART1")"
+[ -b "$PART2" ] || die "$(printf "$L_NO_ROOT_PART" "$PART2")"
 
 # --- форматирование и монтирование ------------------------------------------
 mkfs.vfat -F32 "$PART1"
@@ -1604,22 +2016,34 @@ COPY_PID=$!
 		printf '%s\n' "$pct"
 	done
 	printf '100\n'
-) | whiptail --backtitle "$BACKTITLE" --title "Копирование системы" \
-	--gauge "Копирование корневой ФС на $DISK..." 8 70 0
+) | whiptail --backtitle "$BACKTITLE" --title "$L_T_COPY" \
+	--gauge "$(printf "$L_COPY_GAUGE" "$DISK")" 8 70 0
 copy_rc=0
 wait "$COPY_PID" || copy_rc=$?
 rm -f "$COPY_DONE"
 exec >>"$LOG_FILE" 2>&1
 set -x
-[ "$copy_rc" -eq 0 ] || die "ошибка копирования корневой ФС (см. $LOG_FILE)"
+[ "$copy_rc" -eq 0 ] || die "$(printf "$L_COPY_ERR" "$LOG_FILE")"
 
 mkdir -p "$TARGET/proc" "$TARGET/sys" "$TARGET/dev" "$TARGET/dev/pts" \
 	"$TARGET/run" "$TARGET/tmp" "$TARGET/mnt" "$TARGET/media" "$TARGET/boot/grub"
 chmod 1777 "$TARGET/tmp"
 
-[ -x "$TARGET/bin/busybox" ] || die "копирование системы: отсутствует /bin/busybox"
-[ -f "$TARGET/sbin/init" ] || die "копирование системы: отсутствует /sbin/init"
-[ -f "$TARGET/usr/bin/sway" ] || die "копирование системы: отсутствует /usr/bin/sway"
+[ -x "$TARGET/bin/busybox" ] || die "$L_NO_BUSYBOX"
+[ -f "$TARGET/sbin/init" ] || die "$L_NO_INIT"
+[ -f "$TARGET/usr/bin/sway" ] || die "$L_NO_SWAY"
+
+# --- модули .squashfs, подключённые в Live-системе --------------------------
+# Основной tar выше копирует объединённый view overlayfs, но /mnt в нём
+# исключён — содержимое смонтированных модулей переносим явно, чтобы
+# прошивки Wi-Fi/GPU работали и после установки (слой поверх системы).
+if [ -d /mnt/modules ]; then
+	for mod_dir in /mnt/modules/*; do
+		[ -d "$mod_dir" ] || continue
+		( cd "$mod_dir" && tar -cf - . ) | ( cd "$TARGET" && tar -xf - ) ||
+			die "$(printf "$L_MOD_ERR" "$LOG_FILE")"
+	done
+fi
 
 # --- hostname и часовой пояс в установленной системе ------------------------
 printf '%s\n' "$TARGET_HOSTNAME" > "$TARGET/etc/hostname"
@@ -1632,11 +2056,23 @@ cat "/usr/share/zoneinfo/$TIMEZONE" > "$TARGET/etc/localtime"
 chmod 644 "$TARGET/etc/hostname" "$TARGET/etc/hosts" \
 	"$TARGET/etc/timezone" "$TARGET/etc/localtime"
 
+# --- раскладка клавиатуры в конфиге Sway ------------------------------------
+# Раскладка, выбранная на шаге Keyboard Layout, подменяет us,ru по
+# умолчанию и в домашнем конфиге, и в системном: копия домашнего конфига
+# новому пользователю сделает это ниже.
+for sway_cfg in "$TARGET/home/anty/.config/sway/config" \
+	"$TARGET/etc/sway/config"; do
+	[ -f "$sway_cfg" ] || continue
+	grep -q 'xkb_layout ' "$sway_cfg" ||
+		die "$(printf "$L_KB_APPLY_ERR" "$sway_cfg")"
+	sed -i "s/xkb_layout .*/xkb_layout $XKB_LAYOUT/" "$sway_cfg"
+done
+
 # Ядро и конфиг mkinitfs для реального железа.
 cp /boot/vmlinuz-lts "$TARGET/boot/vmlinuz-lts"
 rm -f "$TARGET/boot/initramfs.gz"
 KVER=$(basename "$(find "$TARGET/lib/modules" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)")
-[ -n "$KVER" ] || die "не найдены модули ядра в $TARGET/lib/modules"
+[ -n "$KVER" ] || die "$(printf "$L_NO_MODULES" "$TARGET/lib/modules")"
 mkdir -p "$TARGET/etc/mkinitfs"
 cat > "$TARGET/etc/mkinitfs/mkinitfs.conf" <<'CONF'
 features="base ata cdrom ext4 keymap kms mmc scsi usb virtio"
@@ -1646,8 +2082,8 @@ CONF
 # --- fstab по UUID ----------------------------------------------------------
 EFI_UUID=$(blkid -s UUID -o value "$PART1")
 ROOT_UUID=$(blkid -s UUID -o value "$PART2")
-[ -n "$EFI_UUID" ] || die "не удалось получить UUID раздела EFI"
-[ -n "$ROOT_UUID" ] || die "не удалось получить UUID root-раздела"
+[ -n "$EFI_UUID" ] || die "$L_NO_EFI_UUID"
+[ -n "$ROOT_UUID" ] || die "$L_NO_ROOT_UUID"
 cat > "$TARGET/etc/fstab" <<EOF
 UUID=$ROOT_UUID / ext4 rw,relatime 0 1
 UUID=$EFI_UUID /boot/efi vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=utf8,shortname=mixed,errors=remount-ro 0 2
@@ -1715,11 +2151,11 @@ GRUB_DISABLE_OS_PROBER=true
 EOF
 
 chroot "$TARGET" /bin/sh -c "mkinitfs -o /boot/initramfs-lts '$KVER'"
-[ -f "$TARGET/boot/initramfs-lts" ] || die "mkinitfs не создал /boot/initramfs-lts"
+[ -f "$TARGET/boot/initramfs-lts" ] || die "$L_NO_INITRAMFS"
 
 chroot "$TARGET" /bin/sh -c 'grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=anty --no-nvram --removable'
 chroot "$TARGET" /bin/sh -c 'grub-mkconfig -o /boot/grub/grub.cfg'
-[ -f "$TARGET/boot/grub/grub.cfg" ] || die "grub-mkconfig не создал /boot/grub/grub.cfg"
+[ -f "$TARGET/boot/grub/grub.cfg" ] || die "$L_NO_GRUBCFG"
 
 sync
 set +x
@@ -1728,8 +2164,8 @@ exec 8>&- 9>&-
 LOG_FDS_SAVED=0
 cleanup
 
-if whiptail --backtitle "$BACKTITLE" --title "Готово" \
-	--yesno "Установка anty 0.2 завершена.\n\nПерезагрузить систему сейчас?" 10 60; then
+if whiptail --backtitle "$BACKTITLE" --title "$L_T_DONE" \
+	--yesno "$L_DONE" 10 60; then
 	reboot
 fi
 INSTALL
@@ -2135,56 +2571,116 @@ while read -r mod; do
 done < /modules.load
 sleep 0.2
 
-# Ждём появления блочных устройств (USB/оптический привод/Ventoy).
+# Ждём появления блочных устройств: devtmpfs создаёт узлы сразу после
+# загрузки драйверов, а dm-mod поднимает /dev/dm-* (Ventoy, LVM).
 i=0
-while [ "$i" -lt 80 ]; do
-	[ -b /dev/sr0 ] || [ -b /dev/sda ] || [ -b /dev/sdb ] || [ -b /dev/nvme0n1 ] && break
+while [ "$i" -lt 50 ]; do
+	for probe in /dev/dm-0 /dev/sr0 /dev/sda /dev/vda /dev/nvme0n1 /dev/mmcblk0; do
+		[ -b "$probe" ] && break 2
+	done
 	sleep 0.1
 	i=$((i + 1))
 done
-sleep 0.5
 
-say "поиск образа anty.sqfs"
+# Поиск загрузочного носителя: до 15 попыток с паузой 1 с. Перебираются
+# все блочные устройства, включая /dev/dm-* и /dev/mapper/* — Ventoy
+# отдаёт содержимое ISO через device-mapper, а не через /dev/sr0.
+say "поиск anty/filesystem.squashfs (до 15 с)"
 found=
+SQFILE=
 attempt=0
-while [ "$attempt" -lt 20 ]; do
+while [ "$attempt" -lt 15 ]; do
 	for dev in \
-		/dev/sr[0-9] /dev/sr[0-9][0-9] \
-		/dev/sd[a-z] /dev/sd[a-z][0-9] /dev/sd[a-z][0-9][0-9] \
-		/dev/nvme[0-9]*n[0-9]*p[0-9]* /dev/nvme[0-9]*n[0-9]* \
-		/dev/vd[a-z] /dev/vd[a-z][0-9] /dev/vd[a-z][0-9][0-9] \
-		/dev/mmcblk[0-9]*p[0-9]* /dev/mmcblk[0-9]*; do
+		/dev/dm-* /dev/mapper/* \
+		/dev/sr* /dev/sd* \
+		/dev/nvme* /dev/vd* /dev/mmcblk*; do
 		[ -b "$dev" ] || continue
 		mounted=
-		for fstype in iso9660 vfat exfat ext4 auto; do
-			if mount -o ro -t "$fstype" "$dev" /media/cdrom 2>/dev/null; then
-				mounted=1
-				break
-			fi
-		done
+		# Без -t ядро само перебирает ФС (mount(2) с пустым типом);
+		# явные типы — fallback, если автоопределение не сработало.
+		if mount -o ro "$dev" /media/cdrom 2>/dev/null; then
+			mounted=1
+		elif mount -o ro -t iso9660 "$dev" /media/cdrom 2>/dev/null; then
+			mounted=1
+		elif mount -o ro -t vfat "$dev" /media/cdrom 2>/dev/null; then
+			mounted=1
+		fi
 		[ -n "$mounted" ] || continue
-		if [ -f /media/cdrom/anty.sqfs ]; then
+		if [ -f /media/cdrom/anty/filesystem.squashfs ]; then
+			SQFILE=/media/cdrom/anty/filesystem.squashfs
+		else
+			# Запасной вариант имени корневого слоя: *.sqfs.
+			for f in /media/cdrom/anty/*.sqfs; do
+				[ -f "$f" ] || continue
+				SQFILE=$f
+				break
+			done
+		fi
+		if [ -n "$SQFILE" ]; then
 			found=$dev
 			break
 		fi
+		# Носитель есть, но нужного файла нет (например, раздел Ventoy
+		# с самим ISO-файлом) — отмонтируем и пробуем следующий.
 		umount /media/cdrom 2>/dev/null || true
 	done
 	[ -n "$found" ] && break
 	attempt=$((attempt + 1))
-	[ "$attempt" -lt 20 ] && sleep 0.5
+	[ "$attempt" -lt 15 ] && sleep 1
 done
-[ -n "$found" ] || fail "не найден anty.sqfs на доступных носителях"
+[ -n "$found" ] || fail "не найден anty/filesystem.squashfs на доступных носителях"
 say "носитель: $found"
 
-mount -t squashfs -o ro,loop /media/cdrom/anty.sqfs /sysroot ||
+mount -t squashfs -o ro,loop "$SQFILE" /sysroot ||
 	fail "не удалось смонтировать squashfs"
 
-# Нижний слой — squashfs (ro), верхний — tmpfs (rw).
+# --- модули .squashfs из /anty/modules на носителе ---------------------------
+# Любой желающий может положить свой модуль на флешку — он ляжет поверх
+# системы без пересборки ISO. Порядок: файлы сортируются (глоб раскрывает
+# отсортированно), каждый новый модуль встаёт ПЕРЕД предыдущими в lowerdir,
+# т.е. последний по сортировке — верхний слой; корень — последним.
+mkdir -p /mnt/modules
+LOWER=
+for sq in /media/cdrom/anty/modules/*.squashfs; do
+	[ -f "$sq" ] || continue
+	name=${sq##*/}
+	name=${name%.squashfs}
+	mkdir -p "/mnt/modules/$name"
+	if mount -t squashfs -o ro,loop "$sq" "/mnt/modules/$name" 2>/dev/null; then
+		say "модуль: $name"
+		if [ -n "$LOWER" ]; then
+			LOWER="/mnt/modules/$name:$LOWER"
+		else
+			LOWER="/mnt/modules/$name"
+		fi
+	else
+		say "ОШИБКА: не удалось смонтировать модуль $name — пропускаем"
+	fi
+done
+
+# Нижний слой — squashfs (+ модули, если есть), верхний — tmpfs (rw).
 mkdir -p /run/anty
 mount -t tmpfs -o mode=0755 none /run/anty || fail "не удалось смонтировать tmpfs"
 mkdir -p /run/anty/upper /run/anty/work
-mount -t overlay -o lowerdir=/sysroot,upperdir=/run/anty/upper,workdir=/run/anty/work \
+if [ -n "$LOWER" ]; then
+	LOWER="$LOWER:/sysroot"
+else
+	LOWER=/sysroot
+fi
+mount -t overlay -o "lowerdir=$LOWER,upperdir=/run/anty/upper,workdir=/run/anty/work" \
 	overlay /newroot || fail "не удалось смонтировать overlay"
+if [ -n "$LOWER" ] && [ "$LOWER" != /sysroot ]; then
+	say "слои: $LOWER"
+fi
+
+# Модули переносим в новый корень, чтобы /mnt/modules остался виден в
+# Live-системе (anty-install явно копирует содержимое модулей на диск).
+# Даже если перенос не удастся, файлы модулей уже входят в overlay.
+for m in /mnt/modules/*; do
+	[ -d "$m" ] || continue
+	mkdir -p "/newroot$m"
+	mount -o move "$m" "/newroot$m" 2>/dev/null || true
+done
 
 for d in /proc /sys /dev /media/cdrom; do
 	[ -d "$d" ] || continue
@@ -2198,52 +2694,58 @@ INIT
 chmod +x "$INITRD/init"
 (cd "$INITRD" && find . -print | cpio -o -H newc --quiet | gzip -9 -n > "$ISODIR/boot/initramfs.gz")
 
-log "Упаковка корневой ФС в squashfs..."
+log "Упаковка корневой ФС и модулей в squashfs..."
 # xz — самый компактный вариант; BCJ-фильтр x86 заметно уменьшает бинарники.
-mksquashfs "$ROOTFS" "$ISODIR/anty.sqfs" -noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+mkdir -p "$ISODIR/anty/modules"
+mksquashfs "$ROOTFS" "$ISODIR/anty/filesystem.squashfs" \
+	-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+log "Упаковка модуля firmware.squashfs..."
+# Кэш apk (var/cache/apk) модулю не нужен: он только раздувает squashfs.
+rm -rf "$BUILD_MOD/var/cache/apk"/* 2>/dev/null || true
+mksquashfs "$BUILD_MOD" "$ISODIR/anty/modules/firmware.squashfs" \
+	-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
 
-# --- GRUB/UEFI --------------------------------------------------------------
-log "Создание EFI-загрузчика GRUB (grub-mkstandalone)..."
-GRUB_MODULES="iso9660 fat part_msdos part_gpt linux normal configfile search search_fs_file search_label minicmd echo halt reboot"
+# --- GRUB: гибридный ISO (UEFI + Legacy BIOS) -------------------------------
+# grub-mkrescue сам находит все платформы в /usr/lib/grub хоста (i386-pc,
+# x86_64-efi, i386-efi) и собирает: El Torito для CD/DVD, isohybrid-MBR и
+# GPT-ESP для dd-записи на флешку — загрузка работает и под UEFI, и под
+# Legacy BIOS (на Ventoy в том числе). Каталоги обеих основных платформ
+# обязательны — иначе ISO вышел бы без Legacy BIOS и dd-запись не загрузилась.
+log "Сборка гибридного загрузчика GRUB (grub-mkrescue)..."
+command -v grub-mkrescue >/dev/null 2>&1 ||
+	die "не найдена команда grub-mkrescue (пакет grub на хосте)"
+[ -d /usr/lib/grub/i386-pc ] && [ -d /usr/lib/grub/x86_64-efi ] ||
+	die "нет модулей GRUB /usr/lib/grub/{i386-pc,x86_64-efi} (пакет grub на хосте)"
+# Список общий для всех платформ: grub-mkrescue применяет --install-modules
+# к каждой платформе, а efi_gop есть только на EFI, vbe — только на BIOS.
+# all_video ставится везде и тянет свои зависимости (vbe для i386-pc,
+# efi_gop для x86_64-efi); test нужен для `[` в grub.cfg.
+GRUB_MODULES="iso9660 fat part_msdos part_gpt linux normal configfile search search_fs_file search_label test minicmd echo halt reboot all_video"
 
 cat > "$WORK_DIR/grub.cfg" <<'EOF'
 set default=0
 set timeout=0
 
-menuentry "anty 0.2" {
-	# Метка ISO задаётся в xorriso (-V ANTY). Поиск по метке надёжнее, чем
-	# поиск файла: не зависит от порядка разделов и не требует `||` (которого
-	# нет в GRUB script language без модуля sh).
-	search --no-floppy --label --set=root ANTY
+menuentry "anty 0.3" {
+	# Видеомодули зависят от платформы: UEFI отдаёт GOP, Legacy BIOS — VBE.
+	# grub-mkrescue кладёт модули обеих платформ в /boot/grub/<платформа>,
+	# поэтому insmod на своей платформе всегда находит файл.
+	if [ "${grub_platform}" = "efi" ]; then
+		insmod efi_gop
+	else
+		insmod vbe
+		insmod all_video
+	fi
+	# Метка ISO у grub-mkrescue — ISOIMAGE, поэтому ищем сам файл: он есть
+	# и на CD, и на dd-флешке, и на Ventoy (/dev/dm-*, /dev/mapper/ventoy).
+	search --no-floppy --file --set=root /anty/filesystem.squashfs
 	linux ($root)/boot/vmlinuz-lts console=tty0
 	initrd ($root)/boot/initramfs.gz
 }
 EOF
 
-# Конфиг встраивается прямо в EFI-приложение (memdisk: /boot/grub/grub.cfg).
-grub-mkstandalone \
-	-O x86_64-efi \
-	--compress=xz --fonts= --locales= --themes= \
-	--install-modules="$GRUB_MODULES" --modules="$GRUB_MODULES" \
-	-o "$WORK_DIR/BOOTX64.EFI" \
-	"/boot/grub/grub.cfg=$WORK_DIR/grub.cfg"
-
-# Дублируем загрузчик и конфиг в корень ISO.
-mkdir -p "$ISODIR/EFI/BOOT" "$ISODIR/efi/boot" "$ISODIR/boot/grub"
-cp "$WORK_DIR/BOOTX64.EFI" "$ISODIR/EFI/BOOT/BOOTX64.EFI"
-cp "$WORK_DIR/BOOTX64.EFI" "$ISODIR/efi/boot/bootx64.efi"
+mkdir -p "$ISODIR/boot/grub"
 cp "$WORK_DIR/grub.cfg" "$ISODIR/boot/grub/grub.cfg"
-
-# FAT12-образ (2.88 МБ) с тем же standalone-загрузчиком для El Torito UEFI.
-EFI_IMG="$ISODIR/efi.img"
-dd if=/dev/zero of="$EFI_IMG" bs=1024 count=2880 2>/dev/null
-mformat -i "$EFI_IMG" -f 2880 ::
-mmd -i "$EFI_IMG" ::/EFI
-mmd -i "$EFI_IMG" ::/EFI/BOOT
-mcopy -i "$EFI_IMG" "$WORK_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-mmd -i "$EFI_IMG" ::/boot
-mmd -i "$EFI_IMG" ::/boot/grub
-mcopy -i "$EFI_IMG" "$WORK_DIR/grub.cfg" ::/boot/grub/grub.cfg
 
 # --- ISO --------------------------------------------------------------------
 log "Сборка $OUT_ISO ..."
@@ -2251,13 +2753,18 @@ log "Сборка $OUT_ISO ..."
 # root-owned anty.iso и не оставляет пользователю «старый» образ.
 OUT_TMP="${OUT_ISO}.tmp"
 rm -f "$OUT_TMP" 2>/dev/null || true
-xorriso -as mkisofs \
-	-o "$OUT_TMP" \
-	-V ANTY -J -r \
-	-e efi.img -no-emul-boot -boot-load-size 4 \
-	-c boot.catalog \
+grub-mkrescue -o "$OUT_TMP" \
+	--modules="$GRUB_MODULES" --install-modules="$GRUB_MODULES" \
+	--themes= --locales= \
 	"$ISODIR"
 mv -f "$OUT_TMP" "$OUT_ISO"
+
+# Размеры фиксируем сразу после сборки, пока build/iso не очищен (каталог
+# стирается при следующем запуске build.sh) — иначе squashfs не показать.
+log "Размеры образов:"
+log "  anty/filesystem.squashfs:  $(du -h "$ISODIR/anty/filesystem.squashfs" | awk '{print $1}')"
+log "  anty/modules/firmware.squashfs: $(du -h "$ISODIR/anty/modules/firmware.squashfs" | awk '{print $1}')"
+log "  ${OUT_ISO##*/}: $(du -h "$OUT_ISO" | awk '{print $1}')"
 
 log "Готово: $OUT_ISO ($(du -h "$OUT_ISO" | awk '{ print $1 }'))"
 log "Запуск: ./run.sh"

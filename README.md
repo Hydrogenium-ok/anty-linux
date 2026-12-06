@@ -1,7 +1,5 @@
 # anty
 
-<img width="2473" height="1075" alt="anty2" src="https://github.com/user-attachments/assets/e315f755-65d7-47af-81da-e41d72163447" />
-
 **Zero bloat. Pure Wayland.**
 
 **Same Alpine... but easier..**
@@ -9,9 +7,7 @@
 anty is an ultra-light Linux distribution built on Alpine Linux. It boots with
 OpenRC, runs Sway on Wayland, and keeps the whole desktop monochrome. No
 systemd, no heavy daemons, no unnecessary services — just a fast graphical
-environment that stays under 150-300 MB of RAM in everyday use.
-
-<img width="1850" height="1016" alt="изображение" src="https://github.com/user-attachments/assets/abd6eeb2-695c-4103-a98f-5999624a5607" />
+environment that stays under 150 MB of RAM in everyday use.
 
 ## What's new in 0.2
 
@@ -76,7 +72,8 @@ sudo ./build.sh
 The build needs root because it prepares an offline root filesystem and runs
 commands inside `chroot`. The result is:
 
-- `anty.iso` — bootable UEFI image;
+- `anty.iso` — hybrid bootable image (UEFI + Legacy BIOS: CD/DVD, `dd` to a
+  USB stick, Ventoy);
 - `anty.iso.sha256` — checksum;
 - `build/` — cached Alpine packages and intermediate files.
 
@@ -107,12 +104,16 @@ to override the defaults.
 
 ## Install
 
-1. Boot the ISO in UEFI mode.
+1. Boot the ISO — UEFI or Legacy BIOS both work. Writing it with `dd` to a
+   USB stick and booting from Ventoy are supported as well.
 2. Run `anty-install` from the live session.
-3. Follow the six-step wizard: welcome, user account and hostname, password,
-   timezone, disk & partitioning (auto GPT/UEFI layout or manual `cfdisk`),
-   then review the summary and confirm the install. Each step shows its
-   progress in the backtitle, and Cancel goes one step back.
+3. Pick the interface language (English or Русский), then follow the
+   seven-step wizard: welcome, user account and hostname, password,
+   timezone, keyboard layout, disk & partitioning (auto GPT/UEFI layout or
+   manual `cfdisk`), then review the summary and confirm the install. Each
+   step shows its progress in the backtitle, and Cancel goes one step back.
+   The chosen keyboard layout is written into the Sway config of the
+   installed system.
 4. Reboot into the installed system.
 
 The installer detects the live boot medium and does not offer its disk as an
@@ -120,7 +121,7 @@ installation target, so the USB stick or CD you booted from cannot be erased by
 accident.
 
 > **Warning:** the installer still erases the selected target disk completely.
-> Back up anything important first. The ISO targets UEFI systems: the auto
+> Back up anything important first. The installed system targets UEFI: the auto
 > layout is GPT with a 512 MiB EFI partition plus an ext4 root partition,
 > while manual mode lets you partition the disk yourself in `cfdisk`.
 
