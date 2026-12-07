@@ -2,6 +2,8 @@
 
 **Zero bloat. Pure Wayland.**
 
+<img width="2473" height="1075" alt="anty2" src="https://github.com/user-attachments/assets/75bcb2b7-4b8e-4259-b51b-cdcae6140802" />
+
 **Same Alpine... but easier..**
 
 anty is an ultra-light Linux distribution built on Alpine Linux. It boots with
@@ -10,6 +12,8 @@ systemd, no heavy daemons, no unnecessary services — just a fast graphical
 environment that stays under 150 MB of RAM in everyday use.
 
 ## What's new in 0.2
+
+<img width="1846" height="1011" alt="изображение" src="https://github.com/user-attachments/assets/1ef86ddb-5651-421f-9891-ec3261b16b66" />
 
 - **New ASCII ant** — the updated logo is used on the live console and in the
   installer welcome screen.
