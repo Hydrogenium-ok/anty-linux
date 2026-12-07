@@ -11,55 +11,15 @@ OpenRC, runs Sway on Wayland, and keeps the whole desktop monochrome. No
 systemd, no heavy daemons, no unnecessary services — just a fast graphical
 environment that stays under 150 MB of RAM in everyday use.
 
-## What's new in 0.2
+## What's New in `v0.3`
 
-<img width="1846" height="1011" alt="изображение" src="https://github.com/user-attachments/assets/1ef86ddb-5651-421f-9891-ec3261b16b66" />
+<img width="1846" height="1011" alt="изображение" src="https://github.com/user-attachments/assets/259979a3-d5ae-41d4-9fae-5a3a0a8d9e58" />
 
-- **New ASCII ant** — the updated logo is used on the live console and in the
-  installer welcome screen.
-- **`darkmono` for GTK3 and GTK4** — one strict monochrome theme for both
-  toolkit generations. Palette: `#0d0d0d`, `#d4d4d4`, `#4a4a4a`; 1px borders,
-  no rounded corners, no visual noise.
-- **US / RU keyboard layouts** — switch with `Alt+Space`.
-- **PipeWire audio** — PipeWire, WirePlumber and `pipewire-pulse`, with volume
-  and mute keys wired through `pamixer`.
-- **Wi-Fi firmware** — Intel, rtw88, ath10k and Broadcom firmware packages are
-  included when Alpine provides them.
-- **Screenshots on `Print`** — saves a full-screen PNG to
-  `~/screenshot-YYYYmmdd-HHMMSS.png` using `grim`.
-- **More reliable wallpapers** — delayed and final `swaybg` restarts make sure
-  the background appears after login. `Alt+W` cycles through wallpapers.
-- **Smaller ISO** — SquashFS is built with XZ compression and the x86 BCJ
-  filter.
-- **Polished installer** — a fixed 24×78 welcome window with the ant on the
-  left and a clear English introduction on the right.
-- **Safer, clearer installer** — the live boot medium is excluded from the
-  disk list, hostname and timezone are configured, and the root filesystem
-  copy shows a live progress bar.
+* **Slax-Style Modular Architecture (`/anty/modules/*.squashfs`):** Separated the slim base rootfs (`278 MiB`) from the drop-in `firmware.squashfs` module (`265 MiB`), cutting the total ISO size down to **`571 MiB`**. Drop your own `.squashfs` modules into `/anty/modules/` on your USB drive without rebuilding the ISO.
+* **Hybrid UEFI + Legacy BIOS + Ventoy Boot:** Rebuilt GRUB with `boot_hybrid.img` MBR so `anty.iso` boots reliably across **UEFI**, **Legacy BIOS (CSM)**, raw **`dd` USB writes**, and **Ventoy**.
+* **Bilingual Installer (`EN` / `RU`) & Keyboard Layout Selector:** Choose your installer language (**English** or **Русский**) on launch and select your target XKB keyboard layout (`us`, `us,ru`, `us,de`, `us,fr`, `us,es`, `us,ua`, or custom) during setup.
+* **Unified Monochrome Aesthetics & Out-of-the-Box Media:** Built-in zero-radius GTK3/GTK4 theme (`darkmono`), `PipeWire` / `WirePlumber` audio, `cava` visualizer, and `Alt + Space` layout switching.
 
-Thanks to **@sn4il** for the feedback and testing that shaped v0.2.
-
-## Stack
-
-| Layer | Choice |
-| --- | --- |
-| Base | Alpine Linux `latest-stable`, x86_64 |
-| Init | OpenRC |
-| Kernel | `linux-lts` |
-| Display | Sway on Wayland |
-| Bar | Waybar |
-| Terminal | foot |
-| Launcher | fuzzel |
-| Audio | PipeWire + WirePlumber |
-| Network | iwd |
-| Devices | eudev + seatd |
-| Theme | `darkmono` for GTK3 / GTK4 |
-| Font | JetBrains Mono |
-
-Live session: user `anty` with passwordless login, `doas`/`sudo` for members of
-`wheel`, and passwordless root. These credentials are for the live image only —
-the installer asks you to create a user and set a password for the target
-system.
 
 ## Build
 
