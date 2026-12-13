@@ -198,7 +198,7 @@ if ! "$APK" --root "$ROOTFS" --arch "$ARCH" --no-cache $APK_REPOS add \
 	openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg foot fuzzel grim font-jetbrains-mono \
 	mesa-dri-gallium linux-lts linux-firmware-none \
-	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
+	doas doas-sudo-shim nano newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS; then
 	log "WARN: apk add вернул ошибку (вероятно trigger grub в оффлайн-chroot); проверяем наличие обязательных бинарников"
 fi
@@ -219,7 +219,7 @@ fi
 PKGS_REQUIRED="openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
 	kmod eudev dbus seatd sway swaybg foot fuzzel grim font-jetbrains-mono \
 	mesa-dri-gallium mesa llvm-libs linux-lts linux-firmware-none \
-	doas doas-sudo-shim newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
+	doas doas-sudo-shim nano newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS"
 APK_DB=$ROOTFS/lib/apk/db/installed
 [ -f "$APK_DB" ] || die "нет базы apk: $APK_DB"
@@ -444,6 +444,7 @@ mesa-dri-gallium
 llvm-libs
 doas
 doas-sudo-shim
+nano
 newt
 fastfetch
 iwd
@@ -667,7 +668,7 @@ chown -R 1000:1000 "$ROOTFS/home/anty"
 # --- doas/sudo --------------------------------------------------------------
 mkdir -p "$ROOTFS/etc/doas.d"
 cat > "$ROOTFS/etc/doas.d/doas.conf" <<'EOF'
-permit nopass :wheel
+permit nopass keepenv { WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK } :wheel
 EOF
 chmod 600 "$ROOTFS/etc/doas.d/doas.conf"
 
@@ -2216,7 +2217,7 @@ printf '%s:%s\n' "$USERNAME" "$PASS1" | chroot "$TARGET" chpasswd
 set -x
 
 mkdir -p "$TARGET/etc/doas.d"
-printf 'permit nopass :wheel\n' > "$TARGET/etc/doas.d/doas.conf"
+printf 'permit nopass keepenv { WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK } :wheel\n' > "$TARGET/etc/doas.d/doas.conf"
 chmod 600 "$TARGET/etc/doas.d/doas.conf"
 
 # --- OpenRC -----------------------------------------------------------------
