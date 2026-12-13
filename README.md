@@ -159,3 +159,8 @@ anty/
 
 `anty.iso`, `anty.iso.sha256` and `build/` are build artifacts and can be
 removed at any time; `build.sh` recreates them.
+
+### ☕ Support Development / Поддержать разработку
+* **Поддержка из РФ (ЮMoney / СБП):** [Перевести через ЮMoney](https://yoomoney.ru/to/4100119662863791)
+* **Crypto Support (TON / USDT TON):** `UQBZKaPSbiL112IJN5ziumTrT_bTzKhtfrx9kcIlyBLteWOY`
+
