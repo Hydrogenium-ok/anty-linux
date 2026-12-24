@@ -1,3 +1,5 @@
+![anty linux](assets/banner.png)
+
 # anty
 
 **Zero bloat. Pure Wayland.**

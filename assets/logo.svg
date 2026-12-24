@@ -1,0 +1,17 @@
+<svg xmlns="http://w3.org" viewBox="0 0 240 240" width="240" height="240">
+  <g fill="none" stroke="#666666" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter">
+    <polyline points="106,68 92,44 76,44"/>
+    <polyline points="134,68 148,44 164,44"/>
+    <polygon points="104,68 136,68 142,88 128,98 112,98 98,88"/>
+    <rect x="108" y="76" width="4" height="4" fill="#666666"/>
+    <rect x="128" y="76" width="4" height="4" fill="#666666"/>
+    <polygon points="110,98 130,98 136,124 128,136 112,136 104,124"/>
+    <polygon points="108,136 132,136 146,166 138,196 120,204 102,196 94,166"/>
+    <polyline points="106,106 76,92 58,72"/>
+    <polyline points="134,106 164,92 182,72"/>
+    <polyline points="104,118 66,118 48,134"/>
+    <polyline points="136,118 174,118 192,134"/>
+    <polyline points="108,130 72,154 56,188"/>
+    <polyline points="132,130 168,154 184,188"/>
+  </g>
+</svg>
