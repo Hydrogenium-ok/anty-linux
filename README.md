@@ -1,4 +1,4 @@
-![anty linux](assets/banner.png)
+<img width="5120" height="4016" alt="banner" src="https://github.com/user-attachments/assets/b81a36d1-46f2-4107-bf55-48e3aab4acca" />
 
 # anty
 
