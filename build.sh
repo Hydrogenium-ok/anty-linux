@@ -3,15 +3,20 @@
 # Хост сборки: CachyOS/Arch. Нужны: curl, cpio, squashfs-tools, xorriso, grub, mtools.
 #
 # Что получается:
-#   anty.iso (v0.5) — загрузочный UEFI-образ с OpenRC, монохромным Sway,
-#              foot, yambar, fuzzel, cava, обоями из assets/wallpapers,
-#              anty-config и автологином anty.
+#   anty.iso (v0.6) — модульный загрузочный UEFI/Legacy-образ:
+#              00-base.squashfs (Alpine + OpenRC + seatd + PipeWire +
+#              darkmono + wallpapers + anty-install/anty-config) и
+#              сменные модули окружений 01-sway / 02-openbox / 03-kde.
+#              Выбор окружения: параметр ядра anty.de=sway|openbox|kde.
 #
 # Переменные окружения:
-#   ALPINE_VERSION — явно задать версию Alpine (по умолчанию latest-stable);
-#   BRANCH         — ветка Alpine (по умолчанию latest-stable);
-#   WORK_DIR       — каталог сборки (по умолчанию ./build);
-#   OUT_ISO        — путь итогового образа (по умолчанию ./anty.iso).
+#   ALPINE_VERSION     — явно задать версию Alpine (по умолчанию latest-stable);
+#   BRANCH             — ветка Alpine (по умолчанию latest-stable);
+#   WORK_DIR           — каталог сборки (по умолчанию ./build);
+#   OUT_ISO            — путь итогового образа (по умолчанию ./anty.iso);
+#   ANTY_BUILD_SWAY    — собирать 01-sway.squashfs (по умолчанию 1);
+#   ANTY_BUILD_OPENBOX — собирать 02-openbox.squashfs (по умолчанию 1);
+#   ANTY_BUILD_KDE     — собирать 03-kde.squashfs (по умолчанию 0).
 
 set -eu
 
@@ -20,6 +25,9 @@ WORK_DIR=${WORK_DIR:-$PROJECT_DIR/build}
 OUT_ISO=${OUT_ISO:-$PROJECT_DIR/anty.iso}
 ARCH=${ARCH:-x86_64}
 BRANCH=${BRANCH:-latest-stable}
+ANTY_BUILD_SWAY=${ANTY_BUILD_SWAY:-1}
+ANTY_BUILD_OPENBOX=${ANTY_BUILD_OPENBOX:-1}
+ANTY_BUILD_KDE=${ANTY_BUILD_KDE:-0}
 
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/$BRANCH"
 RELEASES_URL="$BASE_URL/releases/$ARCH"
@@ -43,6 +51,9 @@ INITRD="$WORK_DIR/initrd"
 ISODIR="$WORK_DIR/iso"
 TOOLS="$WORK_DIR/tools"
 LINUXDIR="$WORK_DIR/linux"
+MOD_SWAY="$WORK_DIR/mod-sway"
+MOD_OPENBOX="$WORK_DIR/mod-openbox"
+MOD_KDE="$WORK_DIR/mod-kde"
 # Каталог сборки (терминология задачи): здесь рождаются squashfs-модули,
 # например $BUILD_DIR/mod-firmware.
 BUILD_DIR="$WORK_DIR"
@@ -128,7 +139,7 @@ add_optional wireplumber
 add_optional pipewire-pulse
 add_optional pamixer
 
-# --- v0.5: панель, ежедневные утилиты и шрифты ------------------------------
+# --- v0.6: панель/утилиты/шрифты (панель уходит в модуль 01-sway) -----------
 # yambar — ультралёгкая панель без GTK (≈0.27 МБ против ≈1.9 МБ у waybar).
 # Пакет есть в community; если его нет в выбранной ветке — fallback на waybar.
 BAR_CMD=yambar
@@ -138,10 +149,9 @@ if ! apk_has_pkg yambar; then
 	BAR_CMD=waybar
 	BAR_PKG=waybar
 fi
-add_optional "$BAR_PKG"
+# Панель yambar и wlr-randr ставятся в модуль 01-sway (не в базу).
 
 # Постустановочный TUI-центр настройки: дисплей, Bluetooth, Wi-Fi.
-add_optional wlr-randr
 add_optional bluez
 add_optional bluez-openrc
 add_optional iwd-openrc
@@ -196,7 +206,7 @@ APK_REPOS="--repository $BASE_URL/main --repository $BASE_URL/community"
 # (grub-probe не видит /dev), поэтому перехватываем ошибку и проверяем бинарники.
 if ! "$APK" --root "$ROOTFS" --arch "$ARCH" --no-cache $APK_REPOS add \
 	openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
-	kmod eudev dbus seatd sway swaybg foot fuzzel grim font-jetbrains-mono \
+	kmod eudev dbus seatd font-jetbrains-mono \
 	mesa-dri-gallium linux-lts linux-firmware-none \
 	doas doas-sudo-shim nano newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS; then
@@ -217,7 +227,7 @@ fi
 # Поэтому каждый запрошенный пакет проверяется по базе apk, а недостающее
 # дозаказывается, пока всё не встанет; иначе сборка останавливается.
 PKGS_REQUIRED="openrc alpine-baselayout alpine-conf ssl_client ca-certificates \
-	kmod eudev dbus seatd sway swaybg foot fuzzel grim font-jetbrains-mono \
+	kmod eudev dbus seatd font-jetbrains-mono \
 	mesa-dri-gallium mesa llvm-libs linux-lts linux-firmware-none \
 	doas doas-sudo-shim nano newt e2fsprogs dosfstools sfdisk cfdisk parted mkinitfs \
 	grub grub-efi efibootmgr util-linux tzdata fastfetch iwd $OPTIONAL_PKGS"
@@ -380,6 +390,93 @@ FW_FILES=$(find "$BUILD_MOD/lib/firmware" -type f 2>/dev/null | wc -l)
 	die "в модуле прошивок найдено файлов: $FW_FILES (ожидалось не меньше 100)"
 log "Модуль прошивок готов: $FW_FILES файлов в lib/firmware"
 
+# --- модули окружений: 01-sway / 02-openbox / 03-kde ------------------------
+# Каждый модуль — самостоятельный overlay-каталог со своими пакетами и
+# конфигами. В базовый 00-base.squashfs окружения не входят: initramfs
+# монтирует базу + выбранный по anty.de= модуль, а anty-install кладёт на
+# диск только базу + выбранный модуль.
+install_module_root() {
+	mod_dir=$1
+	mod_label=$2
+	shift 2
+	log "Сборка модуля $mod_label ($mod_dir)..."
+	rm -rf "$mod_dir"
+	mkdir -p "$mod_dir/etc/apk"
+	cp -a "$ROOTFS/etc/apk/keys" "$mod_dir/etc/apk/keys"
+	mod_usermode=
+	if [ "$(id -u)" -ne 0 ]; then
+		mod_usermode=--usermode
+	fi
+	mod_pkgs=
+	for spec in "$@"; do
+		picked=
+		for p in $(printf '%s\n' "$spec" | tr '|' ' '); do
+			if apk_has_pkg "$p"; then
+				picked=$p
+				break
+			fi
+		done
+		if [ -n "$picked" ]; then
+			mod_pkgs="$mod_pkgs $picked"
+		else
+			log "WARN: модуль $mod_label: пакет не найден в репозиториях ($spec)"
+		fi
+	done
+	mod_pkgs=${mod_pkgs# }
+	[ -n "$mod_pkgs" ] || die "модуль $mod_label: не найдено ни одного пакета"
+	log "Модуль $mod_label: пакеты:$mod_pkgs"
+	if ! "$APK" --root "$mod_dir" --initdb $mod_usermode --arch "$ARCH" \
+		--no-cache $APK_REPOS add $mod_pkgs; then
+		log "WARN: add модуля $mod_label вернул ошибку — проверяем базу apk"
+	fi
+	mod_db=$mod_dir/lib/apk/db/installed
+	mod_missing=
+	for p in $mod_pkgs; do
+		grep -qxF "P:$p" "$mod_db" || mod_missing="$mod_missing $p"
+	done
+	attempt=0
+	while [ -n "$mod_missing" ] && [ "$attempt" -lt 3 ]; do
+		log "WARN: в модуле $mod_label отсутствуют:$mod_missing — повтор"
+		# shellcheck disable=SC2086
+		"$APK" --root "$mod_dir" --initdb $mod_usermode --arch "$ARCH" \
+			--no-cache $APK_REPOS add $mod_missing || true
+		mod_missing=
+		for p in $mod_pkgs; do
+			grep -qxF "P:$p" "$mod_db" || mod_missing="$mod_missing $p"
+		done
+		attempt=$((attempt + 1))
+	done
+	[ -z "$mod_missing" ] || die "модуль $mod_label: apk не установил:$mod_missing"
+	mkdir -p "$mod_dir/etc/anty"
+	printf '%s\n' "$mod_pkgs" > "$mod_dir/etc/anty/module-$mod_label.packages"
+	# Метаданные apk и системные файлы базы из модуля не переносим:
+	# иначе overlay перезаписал бы базу apk/пользователей установленной ФС.
+	rm -rf "$mod_dir/lib/apk" "$mod_dir/etc/apk" "$mod_dir/var/cache/apk" \
+		"$mod_dir/var/lib/apk" 2>/dev/null || true
+	rm -f "$mod_dir/etc/passwd" "$mod_dir/etc/shadow" "$mod_dir/etc/group" \
+		"$mod_dir/etc/gshadow" "$mod_dir/etc/hostname" "$mod_dir/etc/hosts" \
+		"$mod_dir/etc/fstab" "$mod_dir/etc/machine-id" \
+		"$mod_dir/etc/resolv.conf" 2>/dev/null || true
+	log "Модуль $mod_label готов"
+}
+
+if [ "$ANTY_BUILD_SWAY" = 1 ]; then
+	install_module_root "$MOD_SWAY" sway \
+		sway swaybg foot fuzzel grim "$BAR_PKG" wlr-randr \
+		"swaylock|swayidle" "imv"
+fi
+if [ "$ANTY_BUILD_OPENBOX" = 1 ]; then
+	install_module_root "$MOD_OPENBOX" openbox \
+		xorg-server xf86-input-libinput openbox tint2 dmenu xrandr feh imv \
+		xinit xauth setxkbmap "xterm|st|rxvt-unicode" \
+		"xorg-fonts-misc|font-misc-misc"
+fi
+if [ "$ANTY_BUILD_KDE" = 1 ]; then
+	install_module_root "$MOD_KDE" kde \
+		"plasma-desktop|plasma-workspace" kwin konsole dolphin sddm \
+		"plasma-workspace|plasma-desktop" "breeze-icons|hicolor-icon-theme"
+fi
+
 # Проверка обязательных бинарников после установки
 check_bin() {
 	name=$1
@@ -434,11 +531,6 @@ grub-efi
 efibootmgr
 util-linux
 tzdata
-sway
-swaybg
-foot
-fuzzel
-grim
 font-jetbrains-mono
 mesa-dri-gallium
 llvm-libs
@@ -572,10 +664,13 @@ cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="anty"
 ID=anty
 ID_LIKE=alpine
-PRETTY_NAME="anty 0.5"
-VERSION="0.5"
-VERSION_ID="0.5"
+PRETTY_NAME="anty 0.6"
+VERSION="0.6"
+VERSION_ID="0.6"
 EOF
+
+mkdir -p "$ROOTFS/etc/anty"
+printf 'sway\n' > "$ROOTFS/etc/anty/environment"
 
 printf 'anty\n' > "$ROOTFS/etc/hostname"
 cat > "$ROOTFS/etc/hosts" <<'EOF'
@@ -598,7 +693,6 @@ EOF
 cat > "$ROOTFS/etc/environment" <<'EOF'
 LANG=C.UTF-8
 LC_ALL=C.UTF-8
-XDG_SESSION_TYPE=wayland
 GTK_THEME=darkmono
 EOF
 
@@ -769,18 +863,18 @@ fi
 cat >> "$THEME_DIR/gtk-3.0/gtk.css" <<'GTK3'
 
 /* darkmono — строгий монохром anty (GTK3). */
-@define-color theme_bg_color #0d0d0d;
-@define-color theme_fg_color #d4d4d4;
-@define-color theme_base_color #141414;
-@define-color theme_text_color #d4d4d4;
+@define-color theme_bg_color #000000;
+@define-color theme_fg_color #ffffff;
+@define-color theme_base_color #000000;
+@define-color theme_text_color #ffffff;
 @define-color theme_selected_bg_color #4a4a4a;
 @define-color theme_selected_fg_color #ffffff;
-@define-color theme_unfocused_bg_color #0d0d0d;
+@define-color theme_unfocused_bg_color #000000;
 @define-color theme_unfocused_fg_color #8a8a8a;
-@define-color borders #3a3a3a;
-@define-color warning_color #d4d4d4;
-@define-color error_color #d4d4d4;
-@define-color success_color #d4d4d4;
+@define-color borders #ffffff;
+@define-color warning_color #ffffff;
+@define-color error_color #ffffff;
+@define-color success_color #ffffff;
 
 * {
 	border-radius: 0;
@@ -790,16 +884,16 @@ cat >> "$THEME_DIR/gtk-3.0/gtk.css" <<'GTK3'
 }
 
 window, .background {
-	background-color: #0d0d0d;
-	color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
 }
 
 headerbar, .titlebar, toolbar {
-	background-color: #141414;
+	background-color: #000000;
 	background-image: none;
-	color: #d4d4d4;
+	color: #ffffff;
 	border: none;
-	border-bottom: 1px solid #3a3a3a;
+	border-bottom: 1px solid #ffffff;
 	box-shadow: none;
 	min-height: 0;
 	padding: 2px 6px;
@@ -807,92 +901,92 @@ headerbar, .titlebar, toolbar {
 
 button, .button {
 	background-image: none;
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 	padding: 4px 10px;
 }
 
 button:hover { background-color: #1a1a1a; }
-button:active, button:checked { background-color: #d4d4d4; color: #0d0d0d; }
-button:disabled { background-color: #0d0d0d; color: #6a6a6a; border-color: #242424; }
+button:active, button:checked { background-color: #ffffff; color: #000000; }
+button:disabled { background-color: #000000; color: #6a6a6a; border-color: #242424; }
 
 entry, spinbutton, .entry {
 	background-image: none;
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
-	caret-color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
+	caret-color: #ffffff;
 }
 
-entry:focus, spinbutton:focus { border-color: #d4d4d4; }
+entry:focus, spinbutton:focus { border-color: #ffffff; }
 entry selection { background-color: #4a4a4a; color: #ffffff; }
 
 menu, menubar, .menu, popover, popover.background {
-	background-color: #141414;
+	background-color: #000000;
 	background-image: none;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
 
 menuitem { padding: 4px 8px; }
 menuitem:hover { background-color: #4a4a4a; color: #ffffff; }
-menu separator { background-color: #3a3a3a; }
+menu separator { background-color: #ffffff; }
 
 tooltip {
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
 
-scrollbar { background-color: #0d0d0d; border: none; }
-scrollbar slider { background-color: #3a3a3a; border: none; min-width: 6px; min-height: 6px; }
+scrollbar { background-color: #000000; border: none; }
+scrollbar slider { background-color: #ffffff; border: none; min-width: 6px; min-height: 6px; }
 scrollbar slider:hover { background-color: #6a6a6a; }
 
 treeview, list, .list, view, iconview, textview text {
-	background-color: #0d0d0d;
-	color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
 }
 treeview:selected, list row:selected, .list row:selected { background-color: #4a4a4a; color: #ffffff; }
 
 notebook, notebook header, notebook tab {
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
-notebook tab:checked { background-color: #0d0d0d; color: #ffffff; }
+notebook tab:checked { background-color: #000000; color: #ffffff; }
 
-switch { background-color: #141414; border: 1px solid #3a3a3a; }
-switch:checked { background-color: #d4d4d4; }
-switch slider { background-color: #d4d4d4; border: 1px solid #3a3a3a; }
-switch:checked slider { background-color: #0d0d0d; }
+switch { background-color: #000000; border: 1px solid #ffffff; }
+switch:checked { background-color: #ffffff; }
+switch slider { background-color: #ffffff; border: 1px solid #ffffff; }
+switch:checked slider { background-color: #000000; }
 
-check, radio, checkbutton, radiobutton { color: #d4d4d4; }
-check:checked, radio:checked { background-color: #d4d4d4; color: #0d0d0d; border: 1px solid #3a3a3a; }
+check, radio, checkbutton, radiobutton { color: #ffffff; }
+check:checked, radio:checked { background-color: #ffffff; color: #000000; border: 1px solid #ffffff; }
 
-progressbar trough { background-color: #141414; border: 1px solid #3a3a3a; }
-progressbar progress { background-color: #d4d4d4; }
+progressbar trough { background-color: #000000; border: 1px solid #ffffff; }
+progressbar progress { background-color: #ffffff; }
 
-scale trough { background-color: #141414; border: 1px solid #3a3a3a; }
-scale highlight { background-color: #d4d4d4; }
-scale slider { background-color: #d4d4d4; border: 1px solid #3a3a3a; }
+scale trough { background-color: #000000; border: 1px solid #ffffff; }
+scale highlight { background-color: #ffffff; }
+scale slider { background-color: #ffffff; border: 1px solid #ffffff; }
 
-separator { background-color: #3a3a3a; min-width: 1px; min-height: 1px; }
-frame, .frame { border: 1px solid #3a3a3a; }
+separator { background-color: #ffffff; min-width: 1px; min-height: 1px; }
+frame, .frame { border: 1px solid #ffffff; }
 GTK3
 
 cat >> "$THEME_DIR/gtk-4.0/gtk.css" <<'GTK4'
 
 /* darkmono — строгий монохром anty (GTK4). */
-@define-color theme_bg_color #0d0d0d;
-@define-color theme_fg_color #d4d4d4;
-@define-color theme_base_color #141414;
-@define-color theme_text_color #d4d4d4;
+@define-color theme_bg_color #000000;
+@define-color theme_fg_color #ffffff;
+@define-color theme_base_color #000000;
+@define-color theme_text_color #ffffff;
 @define-color theme_selected_bg_color #4a4a4a;
 @define-color theme_selected_fg_color #ffffff;
-@define-color theme_unfocused_bg_color #0d0d0d;
+@define-color theme_unfocused_bg_color #000000;
 @define-color theme_unfocused_fg_color #8a8a8a;
-@define-color borders #3a3a3a;
+@define-color borders #ffffff;
 
 * {
 	border-radius: 0;
@@ -901,16 +995,16 @@ cat >> "$THEME_DIR/gtk-4.0/gtk.css" <<'GTK4'
 }
 
 window, .background {
-	background-color: #0d0d0d;
-	color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
 }
 
 headerbar, .titlebar {
-	background-color: #141414;
+	background-color: #000000;
 	background-image: none;
-	color: #d4d4d4;
+	color: #ffffff;
 	border: none;
-	border-bottom: 1px solid #3a3a3a;
+	border-bottom: 1px solid #ffffff;
 	box-shadow: none;
 	min-height: 0;
 	padding: 2px 6px;
@@ -918,78 +1012,78 @@ headerbar, .titlebar {
 
 button {
 	background-image: none;
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 	padding: 4px 10px;
 }
 button:hover { background-color: #1a1a1a; }
-button:active, button:checked { background-color: #d4d4d4; color: #0d0d0d; }
-button:disabled { background-color: #0d0d0d; color: #6a6a6a; border-color: #242424; }
+button:active, button:checked { background-color: #ffffff; color: #000000; }
+button:disabled { background-color: #000000; color: #6a6a6a; border-color: #242424; }
 
 entry {
 	background-image: none;
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
-	caret-color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
+	caret-color: #ffffff;
 }
-entry:focus { border-color: #d4d4d4; }
+entry:focus { border-color: #ffffff; }
 entry > text > selection { background-color: #4a4a4a; color: #ffffff; }
 
 popover, popover.background, menu {
-	background-color: #141414;
+	background-color: #000000;
 	background-image: none;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
-popover > contents { background-color: #141414; border: none; }
+popover > contents { background-color: #000000; border: none; }
 popover modelbutton:hover, popover menu item:hover { background-color: #4a4a4a; color: #ffffff; }
 
 tooltip {
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
 
-scrollbar { background-color: #0d0d0d; border: none; }
-scrollbar slider { background-color: #3a3a3a; border: none; min-width: 6px; min-height: 6px; }
+scrollbar { background-color: #000000; border: none; }
+scrollbar slider { background-color: #ffffff; border: none; min-width: 6px; min-height: 6px; }
 scrollbar slider:hover { background-color: #6a6a6a; }
 
 listview, columnview, .view, textview > text {
-	background-color: #0d0d0d;
-	color: #d4d4d4;
+	background-color: #000000;
+	color: #ffffff;
 }
 listview > row:selected, columnview > row:selected, row:selected {
 	background-color: #4a4a4a;
 	color: #ffffff;
 }
 
-notebook > header { background-color: #141414; color: #d4d4d4; }
-notebook > header > tabs > tab { border: 1px solid #3a3a3a; padding: 4px 10px; }
-notebook > header > tabs > tab:checked { background-color: #0d0d0d; color: #ffffff; }
+notebook > header { background-color: #000000; color: #ffffff; }
+notebook > header > tabs > tab { border: 1px solid #ffffff; padding: 4px 10px; }
+notebook > header > tabs > tab:checked { background-color: #000000; color: #ffffff; }
 
-switch { background-color: #141414; border: 1px solid #3a3a3a; }
-switch:checked { background-color: #d4d4d4; }
-switch > slider { background-color: #d4d4d4; border: 1px solid #3a3a3a; }
-switch:checked > slider { background-color: #0d0d0d; }
+switch { background-color: #000000; border: 1px solid #ffffff; }
+switch:checked { background-color: #ffffff; }
+switch > slider { background-color: #ffffff; border: 1px solid #ffffff; }
+switch:checked > slider { background-color: #000000; }
 
 checkbutton check, checkbutton radio {
-	background-color: #141414;
-	color: #d4d4d4;
-	border: 1px solid #3a3a3a;
+	background-color: #000000;
+	color: #ffffff;
+	border: 1px solid #ffffff;
 }
-checkbutton check:checked, checkbutton radio:checked { background-color: #d4d4d4; color: #0d0d0d; }
+checkbutton check:checked, checkbutton radio:checked { background-color: #ffffff; color: #000000; }
 
-progressbar trough { background-color: #141414; border: 1px solid #3a3a3a; }
-progressbar progress { background-color: #d4d4d4; }
+progressbar trough { background-color: #000000; border: 1px solid #ffffff; }
+progressbar progress { background-color: #ffffff; }
 
-scale trough { background-color: #141414; border: 1px solid #3a3a3a; }
-scale highlight { background-color: #d4d4d4; }
-scale slider { background-color: #d4d4d4; border: 1px solid #3a3a3a; }
+scale trough { background-color: #000000; border: 1px solid #ffffff; }
+scale highlight { background-color: #ffffff; }
+scale slider { background-color: #ffffff; border: 1px solid #ffffff; }
 
-separator { background-color: #3a3a3a; min-width: 1px; min-height: 1px; }
-frame { border: 1px solid #3a3a3a; }
+separator { background-color: #ffffff; min-width: 1px; min-height: 1px; }
+frame { border: 1px solid #ffffff; }
 GTK4
 
 if [ ! -f "$THEME_DIR/index.theme" ]; then
@@ -1056,15 +1150,18 @@ chmod +x "$ROOTFS/usr/local/bin/anty-autologin"
 
 cat > "$ROOTFS/usr/local/bin/anty-start" <<'EOF'
 #!/bin/sh
-# Сеанс anty: запуск Sway на реальном железе (в т.ч. NVIDIA).
+# Универсальный запуск сеанса anty: окружение читается из /etc/anty/environment.
+# В Live-системе файл создаёт initramfs по параметру ядра anty.de=,
+# в установленной — anty-install по выбору пользователя.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export XDG_RUNTIME_DIR=/run/user/1000
-export XDG_SESSION_TYPE=wayland
-export XDG_CURRENT_DESKTOP=sway
 export GTK_THEME=darkmono
-export WLR_NO_HARDWARE_CURSORS=1
 
-# У yambar нет $DISPLAY, поэтому GLib не может сам поднять сессионный D-Bus.
+ENV=sway
+[ -r /etc/anty/environment ] && ENV=$(cat /etc/anty/environment)
+case "$ENV" in sway|openbox|kde) ;; *) ENV=sway ;; esac
+
+# Сессионный D-Bus (нужен панелям и KDE без logind/systemd).
 if [ ! -S /run/user/1000/bus ]; then
 	/usr/bin/dbus-daemon --session --fork \
 		--address=unix:path=/run/user/1000/bus >/dev/null 2>&1 || true
@@ -1076,15 +1173,34 @@ while [ ! -S /run/user/1000/bus ] && [ "$i" -lt 20 ]; do
 done
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 
-# Явный путь к конфигу: сессия не зависит от HOME/XDG_CONFIG_HOME.
-exec /usr/bin/sway -c /etc/sway/config --unsupported-gpu
+case "$ENV" in
+sway)
+	export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+	export WLR_NO_HARDWARE_CURSORS=1
+	;;
+openbox)
+	export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=openbox
+	;;
+kde)
+	export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE
+	export WLR_NO_HARDWARE_CURSORS=1
+	;;
+esac
+
+for try in "$ENV" sway openbox kde; do
+	if [ -x "/usr/local/bin/anty-start-$try" ]; then
+		exec "/usr/local/bin/anty-start-$try"
+	fi
+done
+printf 'anty-start: не найден модуль окружения для %s\n' "$ENV" >&2
+exec /bin/sh
 EOF
 chmod +x "$ROOTFS/usr/local/bin/anty-start"
 chown 1000:1000 "$ROOTFS/usr/local/bin/anty-start"
 
 cat > "$ROOTFS/usr/local/bin/anty-wallpaper" <<'EOF'
 #!/bin/sh
-# Циклическая смена обоев ($mod+w = Alt+w). Состояние в XDG_RUNTIME_DIR.
+# Циклическая смена обоев. Работает в Sway (swaybg) и X11 (feh).
 set -eu
 DIR=/usr/share/backgrounds/anty
 STATE=${XDG_RUNTIME_DIR:-/tmp}/anty-wallpaper-index
@@ -1099,8 +1215,12 @@ case "$idx" in ''|*[!0-9]*) idx=0 ;; esac
 next=$(( (idx + 1) % count ))
 file=$(printf '%s\n' "$files" | sed -n "$((next + 1))p")
 printf '%s\n' "$next" > "$STATE"
-killall swaybg 2>/dev/null || true
-swaybg -i "$file" -m fill >/dev/null 2>&1 &
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v swaybg >/dev/null 2>&1; then
+	killall swaybg 2>/dev/null || true
+	swaybg -i "$file" -m fill >/dev/null 2>&1 &
+elif [ -n "${DISPLAY:-}" ] && command -v feh >/dev/null 2>&1; then
+	feh --no-fehbg --bg-fill "$file" >/dev/null 2>&1 || true
+fi
 EOF
 chmod +x "$ROOTFS/usr/local/bin/anty-wallpaper"
 
@@ -1113,10 +1233,11 @@ exec grim "$dir/screenshot-$(date +%Y%m%d-%H%M%S).png"
 EOF
 chmod +x "$ROOTFS/usr/local/bin/anty-screenshot"
 
-# --- помощники панели yambar -------------------------------------------------
+# --- помощники панели yambar (модуль 01-sway) -------------------------------
 # Раскладка EN/RU: yambar не умеет wildcard в sway-xkb, поэтому читаем
 # активную раскладку через i3-IPC Sway и отдаём один тег.
-cat > "$ROOTFS/usr/local/bin/anty-bar-layout" <<'EOF'
+mkdir -p "$MOD_SWAY/usr/local/bin"
+cat > "$MOD_SWAY/usr/local/bin/anty-bar-layout" <<'EOF'
 #!/bin/sh
 # Печатает один yambar-тег: layout|string|EN (или RU).
 layout=--
@@ -1133,10 +1254,10 @@ if command -v swaymsg >/dev/null 2>&1; then
 fi
 printf 'layout|string|%s\n\n' "$layout"
 EOF
-chmod +x "$ROOTFS/usr/local/bin/anty-bar-layout"
+chmod +x "$MOD_SWAY/usr/local/bin/anty-bar-layout"
 
 # Батарея: BAT*/capacity или "AC" на машинах без аккумулятора.
-cat > "$ROOTFS/usr/local/bin/anty-bar-battery" <<'EOF'
+cat > "$MOD_SWAY/usr/local/bin/anty-bar-battery" <<'EOF'
 #!/bin/sh
 # Печатает один yambar-тег: battery|string|78% (+78%, =78%) или AC.
 bat=
@@ -1165,7 +1286,23 @@ case "$cap" in
 *) printf 'battery|string|%s%s%%\n\n' "$mark" "$cap" ;;
 esac
 EOF
-chmod +x "$ROOTFS/usr/local/bin/anty-bar-battery"
+chmod +x "$MOD_SWAY/usr/local/bin/anty-bar-battery"
+
+# Скрипт запуска Sway живёт в модуле 01-sway.
+mkdir -p "$MOD_SWAY/usr/local/bin"
+cat > "$MOD_SWAY/usr/local/bin/anty-start-sway" <<'EOF'
+#!/bin/sh
+# Сеанс Sway на реальном железе (в т.ч. NVIDIA).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/1000
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=sway
+export GTK_THEME=darkmono
+export WLR_NO_HARDWARE_CURSORS=1
+# Явный путь к конфигу: сессия не зависит от HOME/XDG_CONFIG_HOME.
+exec /usr/bin/sway -c /etc/sway/config --unsupported-gpu
+EOF
+chmod +x "$MOD_SWAY/usr/local/bin/anty-start-sway"
 
 # --- установщик anty-install ------------------------------------------------
 cat > "$ROOTFS/usr/local/bin/anty-install" <<'INSTALL'
@@ -1208,12 +1345,12 @@ LOGO_FILE=/etc/motd
 set_lang() {
 	case "$1" in
 	ru)
-		L_BACKTITLE="anty 0.5 установщик"
+		L_BACKTITLE="anty 0.6 установщик"
 		L_ERR_TITLE="Ошибка"
 		L_NEED_CMD="Не найдена команда: %s"
 		L_ROOT_REQ="anty-install: нужен root (doas/sudo не найден)"
 
-		L_WELCOME='Добро пожаловать в anty 0.5!
+		L_WELCOME='Добро пожаловать в anty 0.6!
 
 anty — сверхлёгкий дистрибутив на базе Alpine Linux,
 созданный для скорости, ясности и малого потребления памяти.
@@ -1268,6 +1405,14 @@ anty — сверхлёгкий дистрибутив на базе Alpine Linu
 		L_P_KB_CUSTOM="Введите XKB-код раскладки (например, us,ru):"
 		L_BAD_KB="Недопустимый код раскладки: %s"
 
+		L_T_ENV="Графическое окружение"
+		L_P_ENV="Выберите окружение для установки (модули с ISO):"
+		L_ENV_SWAY="Sway (Wayland) — флагманский монохром"
+		L_ENV_OPENBOX="Openbox (X11) — ультралёгкий"
+		L_ENV_KDE="KDE Plasma — минимальный монохром"
+		L_ENV_NONE="На ISO не найдено модулей окружений."
+		L_NO_ENV_MOD="Не найден модуль окружения на ISO."
+
 		L_T_DISK="Выбор диска"
 		L_P_DISK="Выберите целевой диск (ВСЕ ДАННЫЕ БУДУТ УДАЛЕНЫ):"
 		L_LIVE_EXCL="Live-носитель %s исключён из списка."
@@ -1298,6 +1443,7 @@ anty — сверхлёгкий дистрибутив на базе Alpine Linu
   Часовой пояс: %s
   Пользователь: %s
   Раскладка:    %s
+  Окружение:    %s
 
 ВНИМАНИЕ: данные на %s будут уничтожены!'
 		L_INSTALL_DESC="Установить anty на %s"
@@ -1313,6 +1459,8 @@ anty — сверхлёгкий дистрибутив на базе Alpine Linu
 		L_NO_BUSYBOX="копирование системы: отсутствует /bin/busybox"
 		L_NO_INIT="копирование системы: отсутствует /sbin/init"
 		L_NO_SWAY="копирование системы: отсутствует /usr/bin/sway"
+		L_NO_OPENBOX="копирование системы: отсутствует /usr/bin/openbox"
+		L_NO_KDE="копирование системы: отсутствует Plasma"
 		L_NO_CONFIG_TOOL="копирование системы: отсутствует /usr/local/bin/anty-config"
 		L_NO_EFI_PART="не появился раздел EFI %s"
 		L_NO_ROOT_PART="не появился root-раздел %s"
@@ -1324,15 +1472,15 @@ anty — сверхлёгкий дистрибутив на базе Alpine Linu
 		L_KB_APPLY_ERR="не удалось применить раскладку клавиатуры в %s"
 		L_INSTALL_ERR="Установка anty завершилась с ошибкой (код %s).\n\nПоследние 15 строк %s:\n\n%s"
 		L_T_DONE="Готово"
-		L_DONE="Установка anty 0.5 завершена.\n\nПерезагрузить систему сейчас?"
+		L_DONE="Установка anty 0.6 завершена.\n\nПерезагрузить систему сейчас?"
 		;;
 	*)
-		L_BACKTITLE="anty 0.5 installer"
+		L_BACKTITLE="anty 0.6 installer"
 		L_ERR_TITLE="Error"
 		L_NEED_CMD="Command not found: %s"
 		L_ROOT_REQ="anty-install: root required (doas/sudo not found)"
 
-		L_WELCOME='Welcome to anty 0.5!
+		L_WELCOME='Welcome to anty 0.6!
 
 anty is an ultra-light Alpine Linux distro,
 built for speed, clarity and low memory use.
@@ -1387,6 +1535,14 @@ Yes — start the install, No — quit.'
 		L_P_KB_CUSTOM="Enter an XKB layout code (e.g. us,ru):"
 		L_BAD_KB="Invalid layout code: %s"
 
+		L_T_ENV="Desktop Environment"
+		L_P_ENV="Choose the environment to install (modules from the ISO):"
+		L_ENV_SWAY="Sway (Wayland) — monochrome flagship"
+		L_ENV_OPENBOX="Openbox (X11) — ultra-light"
+		L_ENV_KDE="KDE Plasma — minimal monochrome"
+		L_ENV_NONE="No environment modules found on the ISO."
+		L_NO_ENV_MOD="Environment module not found on the ISO."
+
 		L_T_DISK="Select Disk"
 		L_P_DISK="Choose the target disk (ALL DATA WILL BE ERASED):"
 		L_LIVE_EXCL="Live medium %s is excluded from the list."
@@ -1417,6 +1573,7 @@ Yes — start the install, No — quit.'
   Timezone:     %s
   User:         %s
   Keyboard:     %s
+  Environment:  %s
 
 WARNING: all data on %s will be destroyed!'
 		L_INSTALL_DESC="Install anty on %s"
@@ -1432,6 +1589,8 @@ WARNING: all data on %s will be destroyed!'
 		L_NO_BUSYBOX="copy: /bin/busybox missing"
 		L_NO_INIT="copy: /sbin/init missing"
 		L_NO_SWAY="copy: /usr/bin/sway missing"
+		L_NO_OPENBOX="copy: /usr/bin/openbox missing"
+		L_NO_KDE="copy: Plasma missing"
 		L_NO_CONFIG_TOOL="copy: /usr/local/bin/anty-config missing"
 		L_NO_EFI_PART="EFI partition %s did not appear"
 		L_NO_ROOT_PART="root partition %s did not appear"
@@ -1443,12 +1602,28 @@ WARNING: all data on %s will be destroyed!'
 		L_KB_APPLY_ERR="failed to apply the keyboard layout in %s"
 		L_INSTALL_ERR="Installation failed (code %s).\n\nLast 15 lines of %s:\n\n%s"
 		L_T_DONE="Done"
-		L_DONE="anty 0.5 installation complete.\n\nReboot the system now?"
+		L_DONE="anty 0.6 installation complete.\n\nReboot the system now?"
 		;;
 	esac
 }
 set_lang en
 BACKTITLE=$L_BACKTITLE
+
+# Путь к squashfs-модулю окружения на Live-ISO и его локализованная метка.
+env_sq() {
+	case "$1" in
+	sway) printf '%s' /media/cdrom/anty/modules/01-sway.squashfs ;;
+	openbox) printf '%s' /media/cdrom/anty/modules/02-openbox.squashfs ;;
+	kde) printf '%s' /media/cdrom/anty/modules/03-kde.squashfs ;;
+	esac
+}
+env_label() {
+	case "$1" in
+	sway) printf '%s' "$L_ENV_SWAY" ;;
+	openbox) printf '%s' "$L_ENV_OPENBOX" ;;
+	kde) printf '%s' "$L_ENV_KDE" ;;
+	esac
+}
 
 errbox() { whiptail --backtitle "$BACKTITLE" --title "$L_ERR_TITLE" --msgbox "$1" 22 78 || true; }
 die() { errbox "$1"; exit 1; }
@@ -1472,7 +1647,7 @@ need_cmd whiptail
 
 # --- выбор языка: самый первый экран, до приветствия ------------------------
 # Строки этого экрана двуязычные — словарь ещё не выбран.
-LANG_CHOICE=$(whiptail --backtitle "anty 0.5 installer / anty 0.5 установщик" \
+LANG_CHOICE=$(whiptail --backtitle "anty 0.6 installer / anty 0.6 установщик" \
 	--title "Language / Язык" \
 	--menu "Select the interface language / Выберите язык интерфейса:" \
 	12 64 2 \
@@ -1522,12 +1697,13 @@ WELCOME_BODY=$(awk '
 ' "$LOGO_TMP" "$RIGHT_TMP")
 rm -f "$LOGO_TMP" "$RIGHT_TMP"
 
-# --- мастер установки: шаги 1..7 --------------------------------------------
+# --- мастер установки: шаги 1..8 --------------------------------------------
 # STEP — состояние конечного автомата. Кнопка отмены ведёт на предыдущий
-# шаг (в шаге 1 — выход), прогресс виден в --backtitle "Step X/7".
-TOTAL_STEPS=7
+# шаг (в шаге 1 — выход), прогресс виден в --backtitle "Step X/8".
+TOTAL_STEPS=8
 STEP=1
 DO_INSTALL=0
+ENVIRONMENT=
 DISK=
 MODE=
 PART1=
@@ -1738,7 +1914,39 @@ while :; do
 			esac
 		done
 		;;
-	6) # Диск и разметка; Live-носитель в список не попадает.
+	6) # Выбор окружения из доступных на ISO squashfs-модулей.
+		ENV_ITEMS=
+		for e in sway openbox kde; do
+			sq=$(env_sq "$e")
+			if [ -f "$sq" ]; then
+				ENV_ITEMS="$ENV_ITEMS $e \"$(env_label "$e")\""
+			fi
+		done
+		if [ -z "$ENV_ITEMS" ]; then
+			# Совместимость со старым монолитным ISO: только Sway.
+			if [ -f /media/cdrom/anty/filesystem.squashfs ]; then
+				ENVIRONMENT=sway
+				STEP=7
+				continue
+			fi
+			errbox "$L_ENV_NONE"
+			STEP=5
+			continue
+		fi
+		ENV_CHOICE=$(eval whiptail --backtitle '"$BACKTITLE"' \
+			--title '"$L_T_ENV"' --menu '"$L_P_ENV"' 16 74 5 \
+			$ENV_ITEMS back '"$L_BACK_ITEM"' 3>&1 1>&2 2>&3) || {
+			STEP=5
+			break
+		}
+		if [ "$ENV_CHOICE" = back ]; then
+			STEP=5
+			break
+		fi
+		ENVIRONMENT=$ENV_CHOICE
+		STEP=7
+		;;
+	7) # Диск и разметка; Live-носитель в список не попадает.
 		# --- определение Live-носителя -------------------------------------
 		# Корень Live-системы — overlay, поэтому ищем исходный ISO/squashfs,
 		# смонтированный в /media/cdrom. Диск этого носителя нельзя
@@ -1868,7 +2076,7 @@ PARTS
 				# shellcheck disable=SC2086
 				DISK=$(eval whiptail --backtitle '"$BACKTITLE"' --title '"$L_T_DISK"' \
 					--menu '"$DISK_PROMPT"' 18 76 8 $DISK_ITEMS 3>&1 1>&2 2>&3) || {
-					STEP=5
+					STEP=6
 					break
 				}
 				sub=2
@@ -1899,7 +2107,7 @@ PARTS
 					PART2="${DISK}2"
 					;;
 				esac
-				STEP=7
+				STEP=8
 				break
 				;;
 			3) # Ручная разметка: cfdisk, затем выбор разделов.
@@ -1948,29 +2156,31 @@ PARTS
 				MODE=manual
 				PART1=$EFI_PART
 				PART2=$ROOT_PART
-				STEP=7
+				STEP=8
 				break
 				;;
 			esac
 		done
 		;;
-	7) # Сводка: <Install> или <Back>.
+	8) # Сводка: <Install> или <Back>.
 		case "$MODE" in
 		auto) MODE_LABEL=$L_MODE_AUTO ;;
 		*) MODE_LABEL=$L_MODE_MANUAL ;;
 		esac
+		ENV_LABEL=$(env_label "$ENVIRONMENT")
 		SUMMARY=$(printf "$L_SUMMARY" "$DISK" "$MODE_LABEL" "$PART1" "$PART2" \
-			"$TARGET_HOSTNAME" "$TIMEZONE" "$USERNAME" "$XKB_LAYOUT" "$DISK")
+			"$TARGET_HOSTNAME" "$TIMEZONE" "$USERNAME" "$XKB_LAYOUT" \
+			"$ENV_LABEL" "$DISK")
 		CHOICE=$(whiptail --backtitle "$BACKTITLE" --title "$L_T_SUMMARY" \
 			--menu "$SUMMARY" 22 76 2 \
 			"Install" "$(printf "$L_INSTALL_DESC" "$DISK")" \
 			"Back" "$L_BACK_DESC" \
 			3>&1 1>&2 2>&3) || {
-			STEP=6
+			STEP=7
 			continue
 		}
 		if [ "$CHOICE" != Install ]; then
-			STEP=6
+			STEP=7
 			continue
 		fi
 		CONFIRM_PROMPT=$(printf "$L_CONFIRM" "$DISK" "$MODE_LABEL")
@@ -2007,6 +2217,8 @@ cleanup() {
 	umount "$TARGET/sys" 2>/dev/null || true
 	umount "$TARGET/proc" 2>/dev/null || true
 	umount "$TARGET" 2>/dev/null || true
+	umount /mnt/anty-layer-env 2>/dev/null || true
+	umount /mnt/anty-layer-base 2>/dev/null || true
 }
 
 on_exit() {
@@ -2071,34 +2283,59 @@ mount -t ext4 "$PART2" "$TARGET"
 mkdir -p "$TARGET/boot/efi"
 mount -t vfat "$PART1" "$TARGET/boot/efi"
 
-# --- копирование работающей Live-системы ------------------------------------
-# Оценка объёма: du -x не переходит в /proc, /sys, /dev, /run, /media/cdrom
-# и /mnt/target — это отдельные файловые системы.
-SRC_KB=$(du -skx / 2>/dev/null | awk 'NR == 1 { print $1 }')
-[ -n "$SRC_KB" ] || SRC_KB=1
-for skip in /tmp /mnt /media; do
-	[ -d "$skip" ] || continue
-	skip_kb=$(du -skx "$skip" 2>/dev/null | awk '{print $1}')
-	[ -n "$skip_kb" ] || skip_kb=0
-	SRC_KB=$((SRC_KB - skip_kb))
-done
-[ "$SRC_KB" -gt 0 ] || SRC_KB=1
-
+# --- копирование базы + выбранного модуля окружения -------------------------
+# Модульный ISO: распаковываем на диск только 00-base.squashfs и выбранный
+# 01-sway / 02-openbox / 03-kde, без остальных окружений. Старый монолитный
+# ISO (filesystem.squashfs) поддерживается запасным копированием overlay.
+BASE_SQ=/media/cdrom/anty/modules/00-base.squashfs
+ENV_SQ=$(env_sq "$ENVIRONMENT")
+LAYER_BASE=/mnt/anty-layer-base
+LAYER_ENV=/mnt/anty-layer-env
 COPY_DONE=/tmp/anty-copy-done.$$
 rm -f "$COPY_DONE"
 
-# Копирование идёт в фоне и пишет полный лог, а gauge получает проценты
-# по фактическому размеру уже записанных данных.
-set +x
-exec 1>&8 2>&9
-(
-	trap 'rc=$?; : > "$COPY_DONE"; exit $rc' 0
-	cd / && tar -cf - \
-		--exclude ./proc --exclude ./sys --exclude ./dev --exclude ./run \
-		--exclude ./tmp --exclude ./mnt --exclude ./media . |
-		( cd "$TARGET" && tar -xf - )
-) </dev/null >>"$LOG_FILE" 2>&1 &
-COPY_PID=$!
+if [ -f "$BASE_SQ" ]; then
+	[ -f "$ENV_SQ" ] || die "$L_NO_ENV_MOD: $ENV_SQ"
+	mkdir -p "$LAYER_BASE" "$LAYER_ENV"
+	mount -t squashfs -o ro,loop "$BASE_SQ" "$LAYER_BASE" ||
+		die "$(printf "$L_COPY_ERR" "$LOG_FILE")"
+	mount -t squashfs -o ro,loop "$ENV_SQ" "$LAYER_ENV" ||
+		die "$(printf "$L_COPY_ERR" "$LOG_FILE")"
+	SRC_KB=$(du -sk "$LAYER_BASE" "$LAYER_ENV" 2>/dev/null |
+		awk '{ s += $1 } END { print s }')
+	[ -n "$SRC_KB" ] && [ "$SRC_KB" -gt 0 ] || SRC_KB=1
+	set +x
+	exec 1>&8 2>&9
+	(
+		trap 'rc=$?; : > "$COPY_DONE"; exit $rc' 0
+		( cd "$LAYER_BASE" && tar -cf - . ) |
+			( cd "$TARGET" && tar -xf - ) || exit 1
+		( cd "$LAYER_ENV" && tar -cf - . ) |
+			( cd "$TARGET" && tar -xf - ) || exit 1
+	) </dev/null >>"$LOG_FILE" 2>&1 &
+	COPY_PID=$!
+else
+	# Fallback: старое монолитное Live-ISO — копируем overlay как раньше.
+	SRC_KB=$(du -skx / 2>/dev/null | awk 'NR == 1 { print $1 }')
+	[ -n "$SRC_KB" ] || SRC_KB=1
+	for skip in /tmp /mnt /media; do
+		[ -d "$skip" ] || continue
+		skip_kb=$(du -skx "$skip" 2>/dev/null | awk '{print $1}')
+		[ -n "$skip_kb" ] || skip_kb=0
+		SRC_KB=$((SRC_KB - skip_kb))
+	done
+	[ "$SRC_KB" -gt 0 ] || SRC_KB=1
+	set +x
+	exec 1>&8 2>&9
+	(
+		trap 'rc=$?; : > "$COPY_DONE"; exit $rc' 0
+		cd / && tar -cf - \
+			--exclude ./proc --exclude ./sys --exclude ./dev --exclude ./run \
+			--exclude ./tmp --exclude ./mnt --exclude ./media . |
+			( cd "$TARGET" && tar -xf - )
+	) </dev/null >>"$LOG_FILE" 2>&1 &
+	COPY_PID=$!
+fi
 (
 	printf '0\n'
 	while [ ! -f "$COPY_DONE" ] && kill -0 "$COPY_PID" 2>/dev/null; do
@@ -2117,6 +2354,10 @@ wait "$COPY_PID" || copy_rc=$?
 rm -f "$COPY_DONE"
 exec >>"$LOG_FILE" 2>&1
 set -x
+if [ -f "$BASE_SQ" ]; then
+	umount "$LAYER_ENV" 2>/dev/null || true
+	umount "$LAYER_BASE" 2>/dev/null || true
+fi
 [ "$copy_rc" -eq 0 ] || die "$(printf "$L_COPY_ERR" "$LOG_FILE")"
 
 mkdir -p "$TARGET/proc" "$TARGET/sys" "$TARGET/dev" "$TARGET/dev/pts" \
@@ -2125,17 +2366,46 @@ chmod 1777 "$TARGET/tmp"
 
 [ -x "$TARGET/bin/busybox" ] || die "$L_NO_BUSYBOX"
 [ -f "$TARGET/sbin/init" ] || die "$L_NO_INIT"
-[ -f "$TARGET/usr/bin/sway" ] || die "$L_NO_SWAY"
+case "$ENVIRONMENT" in
+sway)
+	[ -f "$TARGET/usr/bin/sway" ] || [ -f "$TARGET/usr/sbin/sway" ] ||
+		die "$L_NO_SWAY"
+	;;
+openbox)
+	[ -f "$TARGET/usr/bin/openbox" ] || die "$L_NO_OPENBOX"
+	;;
+kde)
+	[ -d "$TARGET/usr/share/plasma" ] ||
+		[ -x "$TARGET/usr/bin/startplasma-wayland" ] ||
+		[ -x "$TARGET/usr/lib/startplasma-wayland" ] ||
+		[ -x "$TARGET/usr/bin/startplasma-x11" ] ||
+		[ -x "$TARGET/usr/lib/startplasma-x11" ] ||
+		[ -x "$TARGET/usr/bin/startkde" ] || die "$L_NO_KDE"
+	;;
+esac
+[ -f "$TARGET/usr/local/bin/anty-start-$ENVIRONMENT" ] || die "$L_NO_ENV_MOD"
 [ -f "$TARGET/usr/local/bin/anty-config" ] || die "$L_NO_CONFIG_TOOL"
 chmod +x "$TARGET/usr/local/bin/anty-config"
 
-# --- модули .squashfs, подключённые в Live-системе --------------------------
-# Основной tar выше копирует объединённый view overlayfs, но /mnt в нём
-# исключён — содержимое смонтированных модулей переносим явно, чтобы
-# прошивки Wi-Fi/GPU работали и после установки (слой поверх системы).
+# Фиксируем выбранное окружение и список пакетов модуля в apk world.
+mkdir -p "$TARGET/etc/anty"
+printf '%s\n' "$ENVIRONMENT" > "$TARGET/etc/anty/environment"
+if [ -f "$TARGET/etc/anty/module-$ENVIRONMENT.packages" ]; then
+	for mpkg in $(cat "$TARGET/etc/anty/module-$ENVIRONMENT.packages"); do
+		grep -qxF "$mpkg" "$TARGET/etc/apk/world" 2>/dev/null ||
+			printf '%s\n' "$mpkg" >> "$TARGET/etc/apk/world"
+	done
+fi
+
+# --- прочие .squashfs (firmware и пользовательские) -------------------------
+# Модули окружений уже распакованы/выбраны выше — их не копируем, чтобы
+# не наложить Live-окружение поверх выбранного пользователем.
 if [ -d /mnt/modules ]; then
 	for mod_dir in /mnt/modules/*; do
 		[ -d "$mod_dir" ] || continue
+		case "${mod_dir##*/}" in
+		00-base|01-sway|02-openbox|03-kde) continue ;;
+		esac
 		( cd "$mod_dir" && tar -cf - . ) | ( cd "$TARGET" && tar -xf - ) ||
 			die "$(printf "$L_MOD_ERR" "$LOG_FILE")"
 	done
@@ -2156,6 +2426,8 @@ chmod 644 "$TARGET/etc/hostname" "$TARGET/etc/hosts" \
 # Раскладка, выбранная на шаге Keyboard Layout, подменяет us,ru по
 # умолчанию и в домашнем конфиге, и в системном: копия домашнего конфига
 # новому пользователю сделает это ниже.
+mkdir -p "$TARGET/etc/anty"
+printf '%s\n' "$XKB_LAYOUT" > "$TARGET/etc/anty/keyboard"
 for sway_cfg in "$TARGET/home/anty/.config/sway/config" \
 	"$TARGET/etc/sway/config"; do
 	[ -f "$sway_cfg" ] || continue
@@ -2217,7 +2489,7 @@ printf '%s:%s\n' "$USERNAME" "$PASS1" | chroot "$TARGET" chpasswd
 set -x
 
 mkdir -p "$TARGET/etc/doas.d"
-printf 'permit nopass keepenv { WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK } :wheel\n' > "$TARGET/etc/doas.d/doas.conf"
+printf 'permit nopass keepenv { DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK XAUTHORITY } :wheel\n' > "$TARGET/etc/doas.d/doas.conf"
 chmod 600 "$TARGET/etc/doas.d/doas.conf"
 
 # --- OpenRC -----------------------------------------------------------------
@@ -2281,7 +2553,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=0.5
+VERSION=0.6
 
 export NEWT_COLORS='
 root=,black
@@ -2316,7 +2588,7 @@ umask 077
 set_lang() {
 	case "$1" in
 	ru)
-		L_BACKTITLE="anty 0.5 — настройка"
+		L_BACKTITLE="anty 0.6 — настройка"
 		L_ERR_TITLE="Ошибка"
 		L_DONE_TITLE="Готово"
 		L_BACK="Назад"
@@ -2325,14 +2597,14 @@ set_lang() {
 		L_NO_ROOT="Нужны права root (doas/sudo не найден)."
 		L_LANG_PROMPT="Выберите язык интерфейса:"
 
-		L_MAIN_TITLE="anty 0.5 — центр настройки"
+		L_MAIN_TITLE="anty 0.6 — центр настройки"
 		L_MAIN_PROMPT="Выберите раздел:"
 		M_NET="Сеть и Wi-Fi"
 		M_NET_D="iwd: сканирование и подключение, проводная сеть"
 		M_BT="Bluetooth"
 		M_BT_D="bluez: включение, поиск и подключение устройств"
 		M_DISPLAY="Экран и масштаб"
-		M_DISPLAY_D="wlr-randr: разрешение и масштаб в Sway"
+		M_DISPLAY_D="wlr-randr / xrandr: разрешение и масштаб (Wayland/X11)"
 		M_AUDIO="Звук (PipeWire)"
 		M_AUDIO_D="wpctl: устройство вывода и громкость"
 		M_UPDATE="Обновление и информация"
@@ -2379,8 +2651,8 @@ set_lang() {
 		D_SHOW="Показать выходы и режимы"
 		D_MODE="Установить разрешение"
 		D_SCALE="Установить масштаб"
-		L_NO_WLRRANDR="Не найден wlr-randr."
-		L_NO_WAYLAND="Нужна сессия Sway/Wayland (WAYLAND_DISPLAY не задан)."
+		L_NO_WLRRANDR="Не найден wlr-randr или xrandr."
+		L_NO_WAYLAND="Нужна графическая сессия (WAYLAND_DISPLAY или DISPLAY не задан)."
 		L_NO_MODES="Не найдено доступных режимов."
 		L_NO_OUTPUTS="Не найдено выходов."
 		L_MODE="Выберите режим:"
@@ -2413,7 +2685,7 @@ set_lang() {
 		L_NO_APK="Не найден apk."
 		;;
 	*)
-		L_BACKTITLE="anty 0.5 — configuration"
+		L_BACKTITLE="anty 0.6 — configuration"
 		L_ERR_TITLE="Error"
 		L_DONE_TITLE="Done"
 		L_BACK="Back"
@@ -2422,14 +2694,14 @@ set_lang() {
 		L_NO_ROOT="Root privileges required (doas/sudo not found)."
 		L_LANG_PROMPT="Choose interface language:"
 
-		L_MAIN_TITLE="anty 0.5 — configuration center"
+		L_MAIN_TITLE="anty 0.6 — configuration center"
 		L_MAIN_PROMPT="Choose a section:"
 		M_NET="Network & Wi-Fi"
 		M_NET_D="iwd: scan and connect, wired networking"
 		M_BT="Bluetooth"
 		M_BT_D="bluez: power, scan and connect devices"
 		M_DISPLAY="Display & Scaling"
-		M_DISPLAY_D="wlr-randr: resolution and scale in Sway"
+		M_DISPLAY_D="wlr-randr / xrandr: resolution and scale (Wayland/X11)"
 		M_AUDIO="Audio (PipeWire)"
 		M_AUDIO_D="wpctl: output device and volume"
 		M_UPDATE="System Update & Info"
@@ -2476,8 +2748,8 @@ set_lang() {
 		D_SHOW="Show outputs and modes"
 		D_MODE="Set resolution"
 		D_SCALE="Set scale"
-		L_NO_WLRRANDR="wlr-randr not found."
-		L_NO_WAYLAND="A Sway/Wayland session is required (WAYLAND_DISPLAY is not set)."
+		L_NO_WLRRANDR="wlr-randr or xrandr not found."
+		L_NO_WAYLAND="A graphical session is required (WAYLAND_DISPLAY or DISPLAY is not set)."
 		L_NO_MODES="No modes available."
 		L_NO_OUTPUTS="No outputs found."
 		L_MODE="Choose a mode:"
@@ -2738,13 +3010,26 @@ bt_menu() {
 	done
 }
 
-# --- экран и масштаб (wlr-randr) --------------------------------------------
+# --- экран и масштаб (wlr-randr для Wayland, xrandr для X11) ----------------
+disp_backend() {
+	if command -v wlr-randr >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		printf 'wlr'
+		return 0
+	fi
+	if command -v xrandr >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+		printf 'xrandr'
+		return 0
+	fi
+	return 1
+}
+
 disp_ready() {
-	if ! command -v wlr-randr >/dev/null 2>&1; then
+	if ! command -v wlr-randr >/dev/null 2>&1 &&
+		! command -v xrandr >/dev/null 2>&1; then
 		errbox "$L_NO_WLRRANDR"
 		return 1
 	fi
-	if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+	if ! disp_backend >/dev/null 2>&1; then
 		errbox "$L_NO_WAYLAND"
 		return 1
 	fi
@@ -2752,7 +3037,11 @@ disp_ready() {
 }
 
 disp_refresh() {
-	wlr-randr >"$WORK/randr.txt" 2>&1 || true
+	if [ "$(disp_backend)" = wlr ]; then
+		wlr-randr >"$WORK/randr.txt" 2>&1 || true
+	else
+		xrandr --query >"$WORK/randr.txt" 2>&1 || true
+	fi
 }
 
 disp_outputs() {
@@ -2763,7 +3052,13 @@ disp_outputs() {
 
 disp_choose_output() {
 	disp_refresh
-	awk '/^[^[:space:]]/ { print $1 }' "$WORK/randr.txt" >"$WORK/outputs.txt"
+	if [ "$(disp_backend)" = wlr ]; then
+		awk '/^[^[:space:]]/ { print $1 }' "$WORK/randr.txt" \
+			>"$WORK/outputs.txt"
+	else
+		awk '$2 == "connected" { print $1 }' "$WORK/randr.txt" \
+			>"$WORK/outputs.txt"
+	fi
 	set --
 	while read -r out; do
 		set -- "$@" "$out" "$out"
@@ -2775,25 +3070,54 @@ disp_choose_output() {
 
 disp_mode() {
 	disp_ready || return 0
+	backend=$(disp_backend)
 	disp_refresh
-	awk '
-		/^[^[:space:]]/ { out=$1 }
-		/^[[:space:]]+[0-9]+x[0-9]+ px,/ {
-			hz=$3
-			sub(/,$/, "", hz)
-			print out, $1, hz
-		}' "$WORK/randr.txt" >"$WORK/modes.txt"
+	if [ "$backend" = wlr ]; then
+		awk '
+			/^[^[:space:]]/ { out=$1 }
+			/^[[:space:]]+[0-9]+x[0-9]+ px,/ {
+				hz=$3
+				sub(/,$/, "", hz)
+				print out, $1, hz
+			}' "$WORK/randr.txt" >"$WORK/modes.txt"
+	else
+		awk '
+			/^[^[:space:]]/ { out=$1; conn = ($2 == "connected") }
+			conn && /^[[:space:]]+[0-9]+x[0-9]+/ {
+				mode=$1
+				rate=$2
+				gsub(/[*+]/, "", rate)
+				print out, mode, rate
+			}' "$WORK/randr.txt" >"$WORK/modes.txt"
+	fi
 	set --
 	while read -r out mode hz; do
-		set -- "$@" "$out|$mode@$hz" "$out  $mode @ $hz Hz"
+		if [ "$backend" = wlr ]; then
+			set -- "$@" "$out|$mode@$hz" "$out  $mode @ $hz Hz"
+		else
+			set -- "$@" "$out|$mode|$hz" "$out  $mode @ $hz Hz"
+		fi
 	done <"$WORK/modes.txt"
 	[ "$#" -gt 0 ] || { errbox "$L_NO_MODES"; return 0; }
 	choice=$(whiptail --backtitle "$BACKTITLE" --title "$T_DISP" --menu "$L_MODE" \
 		22 82 12 "$@" 3>&1 1>&2 2>&3) || return 0
 	out=${choice%%|*}
-	mode=${choice#*|}
+	rest=${choice#*|}
 	rc=0
-	wlr-randr --output "$out" --mode "$mode" >"$WORK/disp.txt" 2>&1 || rc=$?
+	if [ "$backend" = wlr ]; then
+		mode=$rest
+		wlr-randr --output "$out" --mode "$mode" >"$WORK/disp.txt" 2>&1 || rc=$?
+	else
+		mode=${rest%%|*}
+		hz=${rest#*|}
+		if [ -n "$hz" ] && [ "$hz" != "$rest" ]; then
+			xrandr --output "$out" --mode "$mode" --rate "$hz" \
+				>"$WORK/disp.txt" 2>&1 || rc=$?
+		else
+			xrandr --output "$out" --mode "$mode" \
+				>"$WORK/disp.txt" 2>&1 || rc=$?
+		fi
+	fi
 	if [ "$rc" -eq 0 ]; then
 		msgbox "$L_DONE_TITLE" "$(printf "$L_DISP_OK" "$out")"
 	else
@@ -2803,6 +3127,7 @@ disp_mode() {
 
 disp_scale() {
 	disp_ready || return 0
+	backend=$(disp_backend)
 	out=$(disp_choose_output) || return 0
 	[ -n "$out" ] || return 0
 	scale=$(whiptail --backtitle "$BACKTITLE" --title "$T_DISP" \
@@ -2810,7 +3135,13 @@ disp_scale() {
 		1 "1.00" 1.25 "1.25" 1.5 "1.50" 1.75 "1.75" 2 "2.00" \
 		3>&1 1>&2 2>&3) || return 0
 	rc=0
-	wlr-randr --output "$out" --scale "$scale" >"$WORK/disp.txt" 2>&1 || rc=$?
+	if [ "$backend" = wlr ]; then
+		wlr-randr --output "$out" --scale "$scale" \
+			>"$WORK/disp.txt" 2>&1 || rc=$?
+	else
+		xrandr --output "$out" --scale "${scale}x${scale}" \
+			>"$WORK/disp.txt" 2>&1 || rc=$?
+	fi
 	if [ "$rc" -eq 0 ]; then
 		msgbox "$L_DONE_TITLE" "$(printf "$L_DISP_OK" "$out")"
 	else
@@ -3005,8 +3336,8 @@ ANTYCONFIG
 chmod +x "$ROOTFS/usr/local/bin/anty-config"
 
 # --- конфиг Sway ------------------------------------------------------------
-mkdir -p "$ROOTFS/home/anty/.config/sway" "$ROOTFS/etc/sway"
-cat > "$ROOTFS/home/anty/.config/sway/config" <<'SWAY'
+mkdir -p "$MOD_SWAY/home/anty/.config/sway" "$MOD_SWAY/etc/sway"
+cat > "$MOD_SWAY/home/anty/.config/sway/config" <<'SWAY'
 # anty — монохромный брутализм.
 set $mod Mod1
 set $term foot
@@ -3083,13 +3414,13 @@ exec_always sh -c 'sleep 1.5 && swaymsg output "*" bg @WALLPAPER@ fill && pkill 
 SWAY
 # Флаг g: в строке-страховке два вхождения @WALLPAPER@ (swaymsg и swaybg).
 sed -i "s|@WALLPAPER@|/usr/share/backgrounds/anty/$FIRST_NAME|g" \
-	"$ROOTFS/home/anty/.config/sway/config"
+	"$MOD_SWAY/home/anty/.config/sway/config"
 sed -i "s|@BAR_CMD@|$BAR_CMD|g" \
-	"$ROOTFS/home/anty/.config/sway/config"
-if grep -q '@WALLPAPER@\|@BAR_CMD@' "$ROOTFS/home/anty/.config/sway/config"; then
+	"$MOD_SWAY/home/anty/.config/sway/config"
+if grep -q '@WALLPAPER@\|@BAR_CMD@' "$MOD_SWAY/home/anty/.config/sway/config"; then
 	die "в конфиге Sway остались незаменённые @WALLPAPER@/@BAR_CMD@"
 fi
-cp "$ROOTFS/home/anty/.config/sway/config" "$ROOTFS/etc/sway/config"
+cp "$MOD_SWAY/home/anty/.config/sway/config" "$MOD_SWAY/etc/sway/config"
 # Sanity-проверка: конфиг должен быть целым, иначе Sway уйдёт в fallback-режим.
 for pat in \
 	"exec_always $BAR_CMD" \
@@ -3107,18 +3438,26 @@ for pat in \
 	"bindsym --to-code \$mod+space input \"*\" xkb_switch_layout next" \
 	"xkb_layout us,ru" \
 	"sleep 1.5 && swaymsg output \"*\" bg /usr/share/backgrounds/anty/$FIRST_NAME fill && pkill -x swaybg 2>/dev/null; swaybg -i /usr/share/backgrounds/anty/$FIRST_NAME -m fill &"; do
-	grep -qF "$pat" "$ROOTFS/home/anty/.config/sway/config" ||
+	grep -qF "$pat" "$MOD_SWAY/home/anty/.config/sway/config" ||
 		die "в конфиге Sway отсутствует строка: $pat"
 done
-cmp -s "$ROOTFS/home/anty/.config/sway/config" "$ROOTFS/etc/sway/config" ||
+cmp -s "$MOD_SWAY/home/anty/.config/sway/config" "$MOD_SWAY/etc/sway/config" ||
 	die "конфиг Sway в /home/anty и /etc/sway различается"
 
 # Настоящая проверка парсером Sway (бинарь уже установлен в rootfs).
 # sway -C не запускает композитор: только читает конфиг и возвращает код ошибки.
-if [ -x "$ROOTFS/usr/bin/sway" ] || [ -x "$ROOTFS/usr/sbin/sway" ]; then
+if [ -x "$MOD_SWAY/usr/bin/sway" ] || [ -x "$MOD_SWAY/usr/sbin/sway" ]; then
 	SWAY_CHECK=/usr/bin/sway
-	[ -x "$ROOTFS/usr/sbin/sway" ] && SWAY_CHECK=/usr/sbin/sway
-	if SWAY_OUT=$(chroot "$ROOTFS" /bin/sh -c \
+	[ -x "$MOD_SWAY/usr/sbin/sway" ] && SWAY_CHECK=/usr/sbin/sway
+	# Временный /bin/sh для проверки парсером внутри модуля (в модуль не войдёт).
+	mkdir -p "$MOD_SWAY/bin"
+	cp -a "$ROOTFS/bin/busybox" "$MOD_SWAY/bin/busybox"
+	ln -sf busybox "$MOD_SWAY/bin/sh"
+	[ -f "$MOD_SWAY/lib/ld-musl-x86_64.so.1" ] ||
+		cp -a "$ROOTFS/lib/ld-musl-x86_64.so.1" "$MOD_SWAY/lib/"
+	[ -e "$MOD_SWAY/lib/libc.musl-x86_64.so.1" ] ||
+		cp -a "$ROOTFS/lib/libc.musl-x86_64.so.1" "$MOD_SWAY/lib/"
+	if SWAY_OUT=$(chroot "$MOD_SWAY" /bin/sh -c \
 		"HOME=/home/anty XDG_RUNTIME_DIR=/tmp WLR_BACKENDS=headless exec $SWAY_CHECK -C -c /etc/sway/config" 2>&1); then
 		log "sway -C: конфиг Sway валиден"
 	elif printf '%s\n' "$SWAY_OUT" | grep -q "Error on line"; then
@@ -3134,8 +3473,8 @@ fi
 # --- конфиг панели yambar (монохром без GTK) --------------------------------
 # Единственная палитра: фон #000000, текст и рамки #FFFFFF, скруглений нет.
 if [ "$BAR_CMD" = yambar ]; then
-	mkdir -p "$ROOTFS/home/anty/.config/yambar"
-	cat > "$ROOTFS/home/anty/.config/yambar/config.yml" <<'YAMBAR'
+	mkdir -p "$MOD_SWAY/home/anty/.config/yambar"
+	cat > "$MOD_SWAY/home/anty/.config/yambar/config.yml" <<'YAMBAR'
 # anty — yambar: ультралёгкая монохромная панель.
 # Палитра: 000000 (фон), ffffff (текст/рамки). Без градиентов и акцентов.
 bar:
@@ -3259,12 +3598,12 @@ YAMBAR
 		"network:" \
 		"clock:" \
 		"anty-config"; do
-		grep -qF "$pat" "$ROOTFS/home/anty/.config/yambar/config.yml" ||
+		grep -qF "$pat" "$MOD_SWAY/home/anty/.config/yambar/config.yml" ||
 			die "в конфиге yambar отсутствует: $pat"
 	done
 	# Настоящая проверка парсером yambar (бинарь уже установлен в rootfs).
-	if [ -x "$ROOTFS/usr/bin/yambar" ] && [ "$(id -u)" -eq 0 ]; then
-		if YAMBAR_OUT=$(chroot "$ROOTFS" /usr/bin/yambar -C -s \
+	if [ -x "$MOD_SWAY/usr/bin/yambar" ] && [ "$(id -u)" -eq 0 ]; then
+		if YAMBAR_OUT=$(chroot "$MOD_SWAY" /usr/bin/yambar -C -s \
 			-c /home/anty/.config/yambar/config.yml 2>&1); then
 			log "yambar -C: конфиг панели валиден"
 		elif printf '%s\n' "$YAMBAR_OUT" | grep -qi 'error'; then
@@ -3278,8 +3617,8 @@ YAMBAR
 else
 	# Fallback, если в выбранной ветке Alpine вдруг нет yambar.
 	# Минимальный Waybar в той же монохромной палитре.
-	mkdir -p "$ROOTFS/home/anty/.config/waybar"
-	cat > "$ROOTFS/home/anty/.config/waybar/config" <<'WAYBAR'
+	mkdir -p "$MOD_SWAY/home/anty/.config/waybar"
+	cat > "$MOD_SWAY/home/anty/.config/waybar/config" <<'WAYBAR'
 {
 	"layer": "bottom",
 	"position": "bottom",
@@ -3295,13 +3634,13 @@ else
 }
 WAYBAR
 	if command -v python3 >/dev/null 2>&1; then
-		python3 -m json.tool "$ROOTFS/home/anty/.config/waybar/config" >/dev/null ||
+		python3 -m json.tool "$MOD_SWAY/home/anty/.config/waybar/config" >/dev/null ||
 			die "невалидный JSON в fallback-конфиге Waybar"
 	elif command -v jq >/dev/null 2>&1; then
-		jq -e . "$ROOTFS/home/anty/.config/waybar/config" >/dev/null ||
+		jq -e . "$MOD_SWAY/home/anty/.config/waybar/config" >/dev/null ||
 			die "невалидный JSON в fallback-конфиге Waybar"
 	fi
-	cat > "$ROOTFS/home/anty/.config/waybar/style.css" <<'CSS'
+	cat > "$MOD_SWAY/home/anty/.config/waybar/style.css" <<'CSS'
 * {
 	border: none;
 	border-radius: 0;
@@ -3323,9 +3662,12 @@ window#waybar {
 CSS
 fi
 
+# Убираем временный busybox, добавленный только для проверки конфигов.
+rm -rf "$MOD_SWAY/bin" 2>/dev/null || true
+
 # --- конфиг foot ------------------------------------------------------------
-mkdir -p "$ROOTFS/home/anty/.config/foot"
-cat > "$ROOTFS/home/anty/.config/foot/foot.ini" <<'FOOT'
+mkdir -p "$MOD_SWAY/home/anty/.config/foot"
+cat > "$MOD_SWAY/home/anty/.config/foot/foot.ini" <<'FOOT'
 [main]
 font=JetBrains Mono:size=10
 term=foot
@@ -3352,8 +3694,8 @@ bright7=d4d4d4
 FOOT
 
 # --- конфиг fuzzel (монохромный лаунчер приложений) -------------------------
-mkdir -p "$ROOTFS/home/anty/.config/fuzzel"
-cat > "$ROOTFS/home/anty/.config/fuzzel/fuzzel.ini" <<'FUZZEL'
+mkdir -p "$MOD_SWAY/home/anty/.config/fuzzel"
+cat > "$MOD_SWAY/home/anty/.config/fuzzel/fuzzel.ini" <<'FUZZEL'
 [main]
 font=JetBrains Mono:size=11
 icons-enabled=no
@@ -3374,6 +3716,412 @@ border=4a4a4aff
 width=1
 radius=0
 FUZZEL
+
+# --- окружение 02-openbox: X11, монохромная квадратная тема -----------------
+log "Настройка модуля Openbox (darkmono)..."
+mkdir -p "$MOD_OPENBOX/home/anty/.config/openbox" \
+	"$MOD_OPENBOX/home/anty/.config/tint2" \
+	"$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3" \
+	"$MOD_OPENBOX/usr/local/bin"
+cat > "$MOD_OPENBOX/home/anty/.config/openbox/rc.xml" <<'OBRC'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <resistance><strength>10</strength><screen_edge_strength>20</screen_edge_strength></resistance>
+  <focus><focusNew>yes</focusNew><followMouse>no</followMouse><raiseOnFocus>no</raiseOnFocus></focus>
+  <placement><policy>Smart</policy></placement>
+  <theme>
+    <name>darkmono</name>
+    <titleLayout>NLIMC</titleLayout>
+    <keepBorder>yes</keepBorder>
+    <animateIconify>no</animateIconify>
+    <font place="ActiveWindow"><name>JetBrains Mono</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="InactiveWindow"><name>JetBrains Mono</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="MenuHeader"><name>JetBrains Mono</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="MenuItem"><name>JetBrains Mono</name><size>9</size><weight>normal</weight><slant>normal</slant></font>
+    <font place="OnScreenDisplay"><name>JetBrains Mono</name><size>10</size><weight>normal</weight><slant>normal</slant></font>
+  </theme>
+  <desktops><number>4</number><firstdesk>1</firstdesk><names><name>1</name><name>2</name><name>3</name><name>4</name></names></desktops>
+  <resize><drawContents>no</drawContents></resize>
+  <margins><top>0</top><bottom>24</bottom><left>0</left><right>0</right></margins>
+  <keyboard>
+    <chainQuitKey>C-g</chainQuitKey>
+    <keybind key="A-Return"><action name="Execute"><command>xterm</command></action></keybind>
+    <keybind key="A-d"><action name="Execute"><command>dmenu_run</command></action></keybind>
+    <keybind key="A-e"><action name="Execute"><command>xterm -e lf</command></action></keybind>
+    <keybind key="A-S-c"><action name="Execute"><command>xterm -e anty-config</command></action></keybind>
+    <keybind key="A-w"><action name="Execute"><command>/usr/local/bin/anty-wallpaper</command></action></keybind>
+    <keybind key="Print"><action name="Execute"><command>/usr/local/bin/anty-screenshot</command></action></keybind>
+    <keybind key="A-q"><action name="Close"/></keybind>
+    <keybind key="A-F4"><action name="Close"/></keybind>
+    <keybind key="A-space"><action name="ShowMenu"><menu>root-menu</menu></action></keybind>
+    <keybind key="A-1"><action name="Desktop"><desktop>1</desktop></action></keybind>
+    <keybind key="A-2"><action name="Desktop"><desktop>2</desktop></action></keybind>
+    <keybind key="A-3"><action name="Desktop"><desktop>3</desktop></action></keybind>
+    <keybind key="A-4"><action name="Desktop"><desktop>4</desktop></action></keybind>
+    <keybind key="A-F11"><action name="ToggleFullscreen"/></keybind>
+    <keybind key="A-Tab"><action name="NextWindow"/></keybind>
+  </keyboard>
+  <mouse>
+    <contextFrame>frame</contextFrame>
+    <contextClient>client</contextClient>
+    <dragThreshold>8</dragThreshold>
+  </mouse>
+  <applications/>
+</openbox_config>
+OBRC
+
+cat > "$MOD_OPENBOX/home/anty/.config/openbox/menu.xml" <<'OBMENU'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="anty">
+    <item label="Terminal"><action name="Execute"><command>xterm</command></action></item>
+    <item label="dmenu"><action name="Execute"><command>dmenu_run</command></action></item>
+    <item label="Files (lf)"><action name="Execute"><command>xterm -e lf</command></action></item>
+    <item label="Screenshot"><action name="Execute"><command>/usr/local/bin/anty-screenshot</command></action></item>
+    <item label="Wallpaper"><action name="Execute"><command>/usr/local/bin/anty-wallpaper</command></action></item>
+    <item label="anty-config"><action name="Execute"><command>xterm -e anty-config</command></action></item>
+    <separator/>
+    <item label="Reconfigure"><action name="Reconfigure"/></item>
+    <item label="Exit"><action name="Exit"/></item>
+  </menu>
+</openbox_menu>
+OBMENU
+
+cat > "$MOD_OPENBOX/home/anty/.config/openbox/autostart" <<'OBAUTO'
+# anty openbox: строгий монохром #000000 / #FFFFFF.
+xsetroot -solid '#000000' 2>/dev/null || true
+xset -b 2>/dev/null || true
+if command -v setxkbmap >/dev/null 2>&1 && [ -r /etc/anty/keyboard ]; then
+	setxkbmap "$(cat /etc/anty/keyboard)" 2>/dev/null || true
+fi
+wp=$(find /usr/share/backgrounds/anty -maxdepth 1 -type f 2>/dev/null | sort | head -n 1)
+[ -n "$wp" ] && feh --no-fehbg --bg-fill "$wp" >/dev/null 2>&1 &
+command -v tint2 >/dev/null 2>&1 && tint2 >/dev/null 2>&1 &
+OBAUTO
+
+cat > "$MOD_OPENBOX/home/anty/.config/tint2/tint2rc" <<'TINT2'
+# anty darkmono tint2: #000000 background, #FFFFFF text, 1px border, radius 0.
+# Background 0: panel/task/clock (black, white 1px border).
+rounded = 0
+border_width = 1
+background_color = #000000 100
+border_color = #ffffff 100
+# Background 1: active task (white, black text).
+rounded = 0
+border_width = 1
+background_color = #ffffff 100
+border_color = #ffffff 100
+
+panel_monitor = all
+panel_position = bottom center horizontal
+panel_size = 100% 24
+panel_margin = 0 0
+panel_padding = 0 0 0 0
+panel_background_id = 0
+panel_items = T:C
+panel_font = JetBrains Mono 9
+panel_font_color = #ffffff
+wm_menu = 1
+strut_policy = follow_size
+
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+taskbar_background_id = 0
+taskbar_active_background_id = 0
+task_icon = 0
+task_text = 1
+task_maximum_size = 240 24
+task_padding = 6 2
+task_background_id = 0
+task_active_background_id = 1
+task_font = JetBrains Mono 9
+task_font_color = #ffffff
+task_active_font_color = #000000
+separator_style = empty
+
+time1_format = %d.%m.%Y %H:%M
+time1_font = JetBrains Mono 9
+clock_font_color = #ffffff
+clock_padding = 6 2
+clock_background_id = 0
+
+TINT2
+
+cat > "$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3/themerc" <<'OBTHEME'
+# anty darkmono — квадратная монохромная тема Openbox.
+border.width: 1
+padding.width: 4
+padding.height: 4
+window.handle.width: 0
+window.active.border.color: #ffffff
+window.inactive.border.color: #666666
+window.active.title.bg: solid flat
+window.active.title.bg.color: #000000
+window.active.title.separator.color: #ffffff
+window.inactive.title.bg: solid flat
+window.inactive.title.bg.color: #000000
+window.active.label.text.color: #ffffff
+window.inactive.label.text.color: #999999
+window.label.text.justify: left
+window.active.client.color: #000000
+window.inactive.client.color: #000000
+window.client.padding.width: 0
+window.client.padding.height: 0
+menu.border.width: 1
+menu.border.color: #ffffff
+menu.bg: solid flat
+menu.bg.color: #000000
+menu.title.bg: solid flat
+menu.title.bg.color: #000000
+menu.title.text.color: #ffffff
+menu.items.bg: solid flat
+menu.items.bg.color: #000000
+menu.items.text.color: #ffffff
+menu.items.active.bg: solid flat
+menu.items.active.bg.color: #ffffff
+menu.items.active.text.color: #000000
+menu.separator.color: #ffffff
+menu.separator.width: 1
+menu.separator.padding.width: 0
+menu.separator.padding.height: 0
+osd.bg: solid flat
+osd.bg.color: #000000
+osd.border.width: 1
+osd.border.color: #ffffff
+osd.label.text.color: #ffffff
+button.bg: flat solid
+button.bg.color: #000000
+button.pressed.bg: flat solid
+button.pressed.bg.color: #ffffff
+button.hover.bg: flat solid
+button.hover.bg.color: #ffffff
+maximize.maximized.bg: flat solid
+maximize.maximized.bg.color: #000000
+maximize.unmaximized.bg: flat solid
+maximize.unmaximized.bg.color: #000000
+iconify.pressed.bg: flat solid
+iconify.pressed.bg.color: #ffffff
+close.pressed.bg: flat solid
+close.pressed.bg.color: #ffffff
+desk.pressed.bg: flat solid
+desk.pressed.bg.color: #ffffff
+OBTHEME
+
+# Простые квадратные маски кнопок Openbox (7x7 XBM).
+for b in close iconify maximize desk; do
+	case "$b" in
+	close)
+		cat > "$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3/close.xbm" <<'XBM'
+#define close_width 7
+#define close_height 7
+static unsigned char close_bits[] = {
+  0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41 };
+XBM
+		;;
+	iconify)
+		cat > "$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3/iconify.xbm" <<'XBM'
+#define iconify_width 7
+#define iconify_height 7
+static unsigned char iconify_bits[] = {
+  0x00, 0x00, 0x00, 0x7f, 0x7f, 0x00, 0x00 };
+XBM
+		;;
+	maximize)
+		cat > "$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3/maximize.xbm" <<'XBM'
+#define maximize_width 7
+#define maximize_height 7
+static unsigned char maximize_bits[] = {
+  0x7f, 0x41, 0x41, 0x41, 0x41, 0x41, 0x7f };
+XBM
+		;;
+	desk)
+		cat > "$MOD_OPENBOX/usr/share/themes/darkmono/openbox-3/desk.xbm" <<'XBM'
+#define desk_width 7
+#define desk_height 7
+static unsigned char desk_bits[] = {
+  0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f };
+XBM
+		;;
+	esac
+done
+
+cat > "$MOD_OPENBOX/home/anty/.xinitrc" <<'XINIT'
+#!/bin/sh
+# Пользовательский X11-сеанс anty openbox.
+exec openbox-session
+XINIT
+chmod +x "$MOD_OPENBOX/home/anty/.xinitrc"
+
+cat > "$MOD_OPENBOX/usr/local/bin/anty-start-openbox" <<'OBSTART'
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/1000
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=openbox
+export GTK_THEME=darkmono
+export HOME=${HOME:-/home/anty}
+export XAUTHORITY="$HOME/.Xauthority"
+exec startx "$HOME/.xinitrc" -- :0 -nolisten tcp vt7
+OBSTART
+chmod +x "$MOD_OPENBOX/usr/local/bin/anty-start-openbox"
+
+# --- окружение 03-kde: минимальный монохромный Plasma ----------------------
+log "Настройка модуля KDE (DarkMono)..."
+mkdir -p "$MOD_KDE/usr/share/color-schemes" \
+	"$MOD_KDE/home/anty/.config" \
+	"$MOD_KDE/usr/local/bin"
+cat > "$MOD_KDE/usr/share/color-schemes/DarkMono.colors" <<'KDECOLORS'
+[General]
+ColorScheme=DarkMono
+Name=DarkMono
+BackgroundNormal=0,0,0
+BackgroundAlternate=0,0,0
+ForegroundNormal=255,255,255
+ForegroundInactive=180,180,180
+ForegroundActive=255,255,255
+ForegroundLink=255,255,255
+ForegroundVisited=210,210,210
+ForegroundNegative=255,255,255
+ForegroundNeutral=255,255,255
+ForegroundPositive=255,255,255
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[Colors:Window]
+BackgroundNormal=0,0,0
+BackgroundAlternate=0,0,0
+ForegroundNormal=255,255,255
+ForegroundInactive=180,180,180
+ForegroundActive=255,255,255
+ForegroundLink=255,255,255
+ForegroundVisited=210,210,210
+ForegroundNegative=255,255,255
+ForegroundNeutral=255,255,255
+ForegroundPositive=255,255,255
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[Colors:View]
+BackgroundNormal=0,0,0
+BackgroundAlternate=0,0,0
+ForegroundNormal=255,255,255
+ForegroundInactive=180,180,180
+ForegroundActive=255,255,255
+ForegroundLink=255,255,255
+ForegroundVisited=210,210,210
+ForegroundNegative=255,255,255
+ForegroundNeutral=255,255,255
+ForegroundPositive=255,255,255
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[Colors:Button]
+BackgroundNormal=0,0,0
+BackgroundAlternate=0,0,0
+ForegroundNormal=255,255,255
+ForegroundInactive=180,180,180
+ForegroundActive=255,255,255
+ForegroundLink=255,255,255
+ForegroundVisited=210,210,210
+ForegroundNegative=255,255,255
+ForegroundNeutral=255,255,255
+ForegroundPositive=255,255,255
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[Colors:Selection]
+BackgroundNormal=255,255,255
+BackgroundAlternate=255,255,255
+ForegroundNormal=0,0,0
+ForegroundInactive=0,0,0
+ForegroundActive=0,0,0
+ForegroundLink=0,0,0
+ForegroundVisited=0,0,0
+ForegroundNegative=0,0,0
+ForegroundNeutral=0,0,0
+ForegroundPositive=0,0,0
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[Colors:Tooltip]
+BackgroundNormal=0,0,0
+BackgroundAlternate=0,0,0
+ForegroundNormal=255,255,255
+ForegroundInactive=180,180,180
+ForegroundActive=255,255,255
+ForegroundLink=255,255,255
+ForegroundVisited=210,210,210
+ForegroundNegative=255,255,255
+ForegroundNeutral=255,255,255
+ForegroundPositive=255,255,255
+DecorationFocus=255,255,255
+DecorationHover=255,255,255
+
+[WM]
+activeBackground=0,0,0
+activeForeground=255,255,255
+activeBlend=255,255,255
+inactiveBackground=0,0,0
+inactiveForeground=160,160,160
+inactiveBlend=160,160,160
+KDECOLORS
+
+cat > "$MOD_KDE/home/anty/.config/kdeglobals" <<'KDEGLOBALS'
+[General]
+ColorScheme=DarkMono
+font=JetBrains Mono,10,-1,5,50,0,0,0,0,0
+fixed=JetBrains Mono,10,-1,5,50,0,0,0,0,0
+BackgroundColor=0,0,0
+ForegroundColor=255,255,255
+
+[Icons]
+Theme=breeze
+
+[KDE]
+widgetStyle=Fusion
+AnimationDurationFactor=0
+
+[Palette]
+NormalBackground=0,0,0
+NormalForeground=255,255,255
+KDEGLOBALS
+
+cat > "$MOD_KDE/home/anty/.config/kwinrc" <<'KWINRC'
+[General]
+BorderlessMaximizedWindows=false
+[org.kde.kdecoration2]
+library=org.kde.breeze
+theme=Breeze
+[Compositing]
+Enabled=false
+KWINRC
+
+cat > "$MOD_KDE/usr/local/bin/anty-start-kde" <<'KDESTART'
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/1000
+export GTK_THEME=darkmono
+export QT_QPA_PLATFORMTHEME=kde
+if command -v startplasma-wayland >/dev/null 2>&1; then
+	export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE
+	exec startplasma-wayland
+elif [ -x /usr/lib/startplasma-wayland ]; then
+	export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE
+	exec /usr/lib/startplasma-wayland
+elif command -v startplasma-x11 >/dev/null 2>&1; then
+	export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=KDE
+	exec startplasma-x11
+elif [ -x /usr/lib/startplasma-x11 ]; then
+	export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=KDE
+	exec /usr/lib/startplasma-x11
+elif command -v startkde >/dev/null 2>&1; then
+	export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=KDE
+	exec startkde
+fi
+printf 'anty-start-kde: не найден startplasma/startkde\n' >&2
+exec /bin/sh
+KDESTART
+chmod +x "$MOD_KDE/usr/local/bin/anty-start-kde"
 
 # --- конфиг fastfetch -------------------------------------------------------
 mkdir -p "$ROOTFS/home/anty/.config/fastfetch"
@@ -3441,6 +4189,13 @@ EOF
 grep -q 'ENV=' "$ROOTFS/etc/profile" 2>/dev/null || \
 	printf '\nexport ENV="$HOME/.ashrc"\n' >> "$ROOTFS/etc/profile"
 chown -R 1000:1000 "$ROOTFS/home/anty"
+for mod_home in "$MOD_SWAY/home/anty" "$MOD_OPENBOX/home/anty" "$MOD_KDE/home/anty"; do
+	[ -d "$mod_home" ] && chown -R 1000:1000 "$mod_home"
+done
+# Подчищаем служебные файлы, если apk-зависимости создали их в модулях.
+for mod_dir in "$MOD_SWAY" "$MOD_OPENBOX" "$MOD_KDE"; do
+	rm -rf "$mod_dir/var/cache/apk" "$mod_dir/lib/apk" "$mod_dir/etc/apk" 2>/dev/null || true
+done
 
 # --- initramfs со своим /init -----------------------------------------------
 log "Сборка initramfs..."
@@ -3494,7 +4249,20 @@ done
 # Поиск загрузочного носителя: до 15 попыток с паузой 1 с. Перебираются
 # все блочные устройства, включая /dev/dm-* и /dev/mapper/* — Ventoy
 # отдаёт содержимое ISO через device-mapper, а не через /dev/sr0.
-say "поиск anty/filesystem.squashfs (до 15 с)"
+# Выбор окружения из параметра ядра: anty.de=sway|openbox|kde (по умолчанию sway).
+DE=sway
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	anty.de=*) DE=${arg#anty.de=} ;;
+	esac
+done
+case "$DE" in
+sway|openbox|kde) ;;
+*) DE=sway ;;
+esac
+say "окружение: $DE"
+
+say "поиск anty/modules/00-base.squashfs (до 15 с)"
 found=
 SQFILE=
 attempt=0
@@ -3515,7 +4283,9 @@ while [ "$attempt" -lt 15 ]; do
 			mounted=1
 		fi
 		[ -n "$mounted" ] || continue
-		if [ -f /media/cdrom/anty/filesystem.squashfs ]; then
+		if [ -f /media/cdrom/anty/modules/00-base.squashfs ]; then
+			SQFILE=/media/cdrom/anty/modules/00-base.squashfs
+		elif [ -f /media/cdrom/anty/filesystem.squashfs ]; then
 			SQFILE=/media/cdrom/anty/filesystem.squashfs
 		else
 			# Запасной вариант имени корневого слоя: *.sqfs.
@@ -3537,35 +4307,81 @@ while [ "$attempt" -lt 15 ]; do
 	attempt=$((attempt + 1))
 	[ "$attempt" -lt 15 ] && sleep 1
 done
-[ -n "$found" ] || fail "не найден anty/filesystem.squashfs на доступных носителях"
+[ -n "$found" ] || fail "не найден anty/modules/00-base.squashfs на доступных носителях"
 say "носитель: $found"
 
 mount -t squashfs -o ro,loop "$SQFILE" /sysroot ||
 	fail "не удалось смонтировать squashfs"
 
 # --- модули .squashfs из /anty/modules на носителе ---------------------------
-# Любой желающий может положить свой модуль на флешку — он ляжет поверх
-# системы без пересборки ISO. Порядок: файлы сортируются (глоб раскрывает
-# отсортированно), каждый новый модуль встаёт ПЕРЕД предыдущими в lowerdir,
-# т.е. последний по сортировке — верхний слой; корень — последним.
+# База лежит в /sysroot. Сюда монтируем firmware/пользовательские модули,
+# а поверх них — ТОЛЬКО выбранный по anty.de= модуль окружения
+# (01-sway / 02-openbox / 03-kde). Первый в lowerdir — самый верхний слой.
 mkdir -p /mnt/modules
 LOWER=
-for sq in /media/cdrom/anty/modules/*.squashfs; do
-	[ -f "$sq" ] || continue
-	name=${sq##*/}
-	name=${name%.squashfs}
-	mkdir -p "/mnt/modules/$name"
-	if mount -t squashfs -o ro,loop "$sq" "/mnt/modules/$name" 2>/dev/null; then
-		say "модуль: $name"
-		if [ -n "$LOWER" ]; then
-			LOWER="/mnt/modules/$name:$LOWER"
+if [ -d /media/cdrom/anty/modules ]; then
+	for sq in /media/cdrom/anty/modules/*.squashfs; do
+		[ -f "$sq" ] || continue
+		name=${sq##*/}
+		name=${name%.squashfs}
+		case "$name" in
+		00-base|01-sway|02-openbox|03-kde) continue ;;
+		esac
+		mkdir -p "/mnt/modules/$name"
+		if mount -t squashfs -o ro,loop "$sq" "/mnt/modules/$name" 2>/dev/null; then
+			say "модуль: $name"
+			if [ -n "$LOWER" ]; then
+				LOWER="/mnt/modules/$name:$LOWER"
+			else
+				LOWER="/mnt/modules/$name"
+			fi
 		else
-			LOWER="/mnt/modules/$name"
+			say "ОШИБКА: не удалось смонтировать модуль $name — пропускаем"
+		fi
+	done
+
+	ENV_SQ=
+	for cand in /media/cdrom/anty/modules/0*-"$DE".squashfs; do
+		if [ -f "$cand" ]; then
+			ENV_SQ=$cand
+			break
+		fi
+	done
+	if [ -z "$ENV_SQ" ]; then
+		for cand in \
+			/media/cdrom/anty/modules/01-sway.squashfs \
+			/media/cdrom/anty/modules/02-openbox.squashfs \
+			/media/cdrom/anty/modules/03-kde.squashfs; do
+			if [ -f "$cand" ]; then
+				ENV_SQ=$cand
+				case "$cand" in
+				*sway*) DE=sway ;;
+				*openbox*) DE=openbox ;;
+				*kde*) DE=kde ;;
+				esac
+				say "WARN: модуль $DE найден как запасной вариант"
+				break
+			fi
+		done
+	fi
+	if [ -n "$ENV_SQ" ]; then
+		name=${ENV_SQ##*/}
+		name=${name%.squashfs}
+		mkdir -p "/mnt/modules/$name"
+		if mount -t squashfs -o ro,loop "$ENV_SQ" "/mnt/modules/$name" 2>/dev/null; then
+			say "окружение: $DE ($name)"
+			if [ -n "$LOWER" ]; then
+				LOWER="/mnt/modules/$name:$LOWER"
+			else
+				LOWER="/mnt/modules/$name"
+			fi
+		else
+			say "ОШИБКА: не удалось смонтировать модуль окружения $name"
 		fi
 	else
-		say "ОШИБКА: не удалось смонтировать модуль $name — пропускаем"
+		say "WARN: модуль окружения $DE не найден — загружена только база"
 	fi
-done
+fi
 
 # Нижний слой — squashfs (+ модули, если есть), верхний — tmpfs (rw).
 mkdir -p /run/anty
@@ -3597,17 +4413,37 @@ for d in /proc /sys /dev /media/cdrom; do
 	mount -o move "$d" "/newroot$d" 2>/dev/null || true
 done
 
+# Выбранное окружение сохраняем в /etc/anty/environment: его прочитает
+# anty-start, а anty-install перенесёт настройку в установленную систему.
+mkdir -p /newroot/etc/anty
+printf '%s\n' "$DE" > /newroot/etc/anty/environment
+
 say "передача управления /sbin/init"
 exec switch_root /newroot /sbin/init
 INIT
 chmod +x "$INITRD/init"
 (cd "$INITRD" && find . -print | cpio -o -H newc --quiet | gzip -9 -n > "$ISODIR/boot/initramfs.gz")
 
-log "Упаковка корневой ФС и модулей в squashfs..."
+log "Упаковка базового образа и модулей окружений в squashfs..."
 # xz — самый компактный вариант; BCJ-фильтр x86 заметно уменьшает бинарники.
 mkdir -p "$ISODIR/anty/modules"
-mksquashfs "$ROOTFS" "$ISODIR/anty/filesystem.squashfs" \
+mksquashfs "$ROOTFS" "$ISODIR/anty/modules/00-base.squashfs" \
 	-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+if [ "$ANTY_BUILD_SWAY" = 1 ]; then
+	log "Упаковка модуля 01-sway.squashfs..."
+	mksquashfs "$MOD_SWAY" "$ISODIR/anty/modules/01-sway.squashfs" \
+		-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+fi
+if [ "$ANTY_BUILD_OPENBOX" = 1 ]; then
+	log "Упаковка модуля 02-openbox.squashfs..."
+	mksquashfs "$MOD_OPENBOX" "$ISODIR/anty/modules/02-openbox.squashfs" \
+		-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+fi
+if [ "$ANTY_BUILD_KDE" = 1 ]; then
+	log "Упаковка модуля 03-kde.squashfs..."
+	mksquashfs "$MOD_KDE" "$ISODIR/anty/modules/03-kde.squashfs" \
+		-noappend -comp xz -Xbcj x86 -Xdict-size 100% -b 1M -no-progress
+fi
 log "Упаковка модуля firmware.squashfs..."
 # Кэш apk (var/cache/apk) модулю не нужен: он только раздувает squashfs.
 rm -rf "$BUILD_MOD/var/cache/apk"/* 2>/dev/null || true
@@ -3632,29 +4468,79 @@ command -v grub-mkrescue >/dev/null 2>&1 ||
 GRUB_MODULES="iso9660 fat part_msdos part_gpt linux normal configfile search search_fs_file search_label test minicmd echo halt reboot all_video"
 
 cat > "$WORK_DIR/grub.cfg" <<'EOF'
+# anty darkmono GRUB menu: #000000 background, #FFFFFF text, no rounding.
 set default=0
-set timeout=0
+set timeout=5
+set color_normal=white/black
+set color_highlight=black/white
+set menu_color_normal=white/black
+set menu_color_highlight=black/white
+EOF
 
-menuentry "anty 0.5" {
+grub_menu_entry() {
+	title=$1
+	de=$2
+	cat >> "$WORK_DIR/grub.cfg" <<EOF
+
+menuentry "$title" {
 	# Видеомодули зависят от платформы: UEFI отдаёт GOP, Legacy BIOS — VBE.
-	# grub-mkrescue кладёт модули обеих платформ в /boot/grub/<платформа>,
-	# поэтому insmod на своей платформе всегда находит файл.
-	if [ "${grub_platform}" = "efi" ]; then
+	if [ "\${grub_platform}" = "efi" ]; then
 		insmod efi_gop
 	else
 		insmod vbe
 		insmod all_video
 	fi
-	# Метка ISO у grub-mkrescue — ISOIMAGE, поэтому ищем сам файл: он есть
-	# и на CD, и на dd-флешке, и на Ventoy (/dev/dm-*, /dev/mapper/ventoy).
-	search --no-floppy --file --set=root /anty/filesystem.squashfs
-	linux ($root)/boot/vmlinuz-lts console=tty0
-	initrd ($root)/boot/initramfs.gz
+	# Ищем базовый модуль: он есть на CD, dd-флешке и Ventoy.
+	search --no-floppy --file --set=root /anty/modules/00-base.squashfs
+	linux (\$root)/boot/vmlinuz-lts console=tty0 anty.de=$de
+	initrd (\$root)/boot/initramfs.gz
 }
 EOF
+}
+[ "$ANTY_BUILD_SWAY" = 1 ] && grub_menu_entry "anty 0.6 — Sway (Wayland)" sway
+[ "$ANTY_BUILD_OPENBOX" = 1 ] && grub_menu_entry "anty 0.6 — Openbox (X11)" openbox
+[ "$ANTY_BUILD_KDE" = 1 ] && grub_menu_entry "anty 0.6 — KDE Plasma" kde
 
 mkdir -p "$ISODIR/boot/grub"
 cp "$WORK_DIR/grub.cfg" "$ISODIR/boot/grub/grub.cfg"
+
+# --- меню Syslinux (единое монохромное оформление, те же окружения) --------
+mkdir -p "$ISODIR/boot/syslinux" "$ISODIR/isolinux"
+{
+	printf '# anty 0.6 darkmono syslinux menu\n'
+	printf 'UI menu.c32\n'
+	printf 'PROMPT 0\n'
+	printf 'TIMEOUT 50\n'
+	if [ "$ANTY_BUILD_SWAY" = 1 ]; then
+		printf 'DEFAULT sway\n'
+	else
+		printf 'DEFAULT openbox\n'
+	fi
+	printf '\n'
+	if [ "$ANTY_BUILD_SWAY" = 1 ]; then
+		printf 'LABEL sway\n'
+		printf '  MENU LABEL anty 0.6 - Sway (Wayland)\n'
+		printf '  KERNEL /boot/vmlinuz-lts\n'
+		printf '  INITRD /boot/initramfs.gz\n'
+		printf '  APPEND console=tty0 anty.de=sway\n\n'
+	fi
+	if [ "$ANTY_BUILD_OPENBOX" = 1 ]; then
+		printf 'LABEL openbox\n'
+		printf '  MENU LABEL anty 0.6 - Openbox (X11)\n'
+		printf '  KERNEL /boot/vmlinuz-lts\n'
+		printf '  INITRD /boot/initramfs.gz\n'
+		printf '  APPEND console=tty0 anty.de=openbox\n\n'
+	fi
+	if [ "$ANTY_BUILD_KDE" = 1 ]; then
+		printf 'LABEL kde\n'
+		printf '  MENU LABEL anty 0.6 - KDE Plasma\n'
+		printf '  KERNEL /boot/vmlinuz-lts\n'
+		printf '  INITRD /boot/initramfs.gz\n'
+		printf '  APPEND console=tty0 anty.de=kde\n\n'
+	fi
+} > "$ISODIR/boot/syslinux/syslinux.cfg"
+cp "$ISODIR/boot/syslinux/syslinux.cfg" "$ISODIR/syslinux.cfg"
+cp "$ISODIR/boot/syslinux/syslinux.cfg" "$ISODIR/isolinux/isolinux.cfg"
 
 # --- ISO --------------------------------------------------------------------
 log "Сборка $OUT_ISO ..."
@@ -3671,8 +4557,10 @@ mv -f "$OUT_TMP" "$OUT_ISO"
 # Размеры фиксируем сразу после сборки, пока build/iso не очищен (каталог
 # стирается при следующем запуске build.sh) — иначе squashfs не показать.
 log "Размеры образов:"
-log "  anty/filesystem.squashfs:  $(du -h "$ISODIR/anty/filesystem.squashfs" | awk '{print $1}')"
-log "  anty/modules/firmware.squashfs: $(du -h "$ISODIR/anty/modules/firmware.squashfs" | awk '{print $1}')"
+for sq in "$ISODIR"/anty/modules/*.squashfs; do
+	[ -f "$sq" ] || continue
+	log "  anty/modules/${sq##*/}: $(du -h "$sq" | awk '{print $1}')"
+done
 log "  ${OUT_ISO##*/}: $(du -h "$OUT_ISO" | awk '{print $1}')"
 
 log "Готово: $OUT_ISO ($(du -h "$OUT_ISO" | awk '{ print $1 }'))"

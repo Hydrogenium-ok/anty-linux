@@ -11,22 +11,30 @@ OpenRC, runs Sway on Wayland, and keeps the whole desktop monochrome. No
 systemd, no heavy daemons, no unnecessary services — just a fast graphical
 environment that stays under 150 MB of RAM in everyday use.
 
-## What's new in 0.5
+## What's new in 0.6
 
-- **Ultra-light `yambar` bar** — the GTK-based Waybar is replaced by `yambar`
-  (~0.27 MB instead of ~1.9 MB). The bar keeps the strict `darkmono` look:
-  `#000000` background, `#FFFFFF` text and 1px borders, zero radius, no
-  coloured accents. It shows Sway workspaces, the active EN/RU layout,
-  PipeWire volume, network state, battery and the clock.
-- **`anty-config` post-install center** — a console TUI (whiptail, same
-  monochrome palette as the installer) for Network & Wi-Fi, Bluetooth,
-  Display & Scaling, Audio and System Update & Info, without remembering
-  `iwctl`, `bluetoothctl`, `wlr-randr` or `wpctl` commands.
-- **Daily toolkit** — `lf` file manager, `imv` image viewer, `7zip`, `unzip`,
-  `xz`, `zstd` and `tar`, plus DejaVu, Noto Emoji and Font Awesome for full
-  Unicode and icon coverage.
-- **One strict palette everywhere** — `darkmono` now uses pure black and white
-  for Sway borders and the bar as well.
+- **Modular environments (`.squashfs`)** — the live image is split into a
+  shared `00-base.squashfs` (Alpine, OpenRC, seatd, PipeWire/WirePlumber,
+  `darkmono` theme, wallpapers, `anty-install` and `anty-config`) plus
+  swappable environment modules:
+  - `01-sway.squashfs` — monochrome Wayland flagship (Sway, yambar, swaybg,
+    foot, fuzzel, grim, wlr-randr);
+  - `02-openbox.squashfs` — ultra-light X11 for weak hardware (Xorg, Openbox,
+    tint2, dmenu, xrandr, feh, imv) with a square `darkmono` Openbox theme;
+  - `03-kde.squashfs` — minimal monochrome KDE Plasma with `DarkMono.colors`
+    (built on demand with `ANTY_BUILD_KDE=1`).
+- **Boot-time environment switch** — the initramfs reads `anty.de=sway|openbox|kde`
+  (default `sway`) and overlays only the base plus the chosen module. GRUB and
+  Syslinux menus list the available environments in the monochrome style.
+- **Installer environment selection** — `anty-install` now has an environment
+  step, unpacks only the base and the selected module, writes
+  `/etc/anty/environment`, and configures the user session autostart.
+- **Display control in every session** — the `anty-config` Display & Scaling
+  section uses `wlr-randr` on Wayland and `xrandr` on X11.
+- **Strict `darkmono` everywhere** — `#000000` background, `#FFFFFF` text and
+  1px borders with zero radius across Sway, Openbox/tint2 and KDE.
+- **Previous 0.5 toolkit preserved** — yambar bar, TUI configuration center,
+  `lf`, `imv`, archive tools and full Unicode/icon font coverage.
 
 Thanks to **@sn4il** for the feedback and testing that shaped earlier releases.
 
@@ -37,10 +45,10 @@ Thanks to **@sn4il** for the feedback and testing that shaped earlier releases.
 | Base | Alpine Linux `latest-stable`, x86_64 |
 | Init | OpenRC |
 | Kernel | `linux-lts` |
-| Display | Sway on Wayland |
-| Bar | yambar (no GTK) |
-| Terminal | foot |
-| Launcher | fuzzel |
+| Display | Modular: Sway (Wayland), Openbox (X11), KDE Plasma (optional) |
+| Bar | yambar (Sway), tint2 (Openbox) |
+| Terminal | foot (Sway), xterm (Openbox), konsole (KDE) |
+| Launcher | fuzzel (Sway), dmenu (Openbox) |
 | Audio | PipeWire + WirePlumber |
 | Network | iwd |
 | Devices | eudev + seatd |
@@ -77,10 +85,17 @@ Environment overrides:
 
 ```sh
 ALPINE_VERSION=3.22 BRANCH=v3.22 OUT_ISO=/tmp/anty.iso sudo -E ./build.sh
+
+# Default: base + sway + openbox. Add KDE, or skip individual modules:
+ANTY_BUILD_KDE=1 sudo -E ./build.sh
+ANTY_BUILD_OPENBOX=0 sudo -E ./build.sh
 ```
 
 Available variables: `ALPINE_VERSION`, `BRANCH`, `WORK_DIR`, `OUT_ISO`,
-`ARCH`.
+`ARCH`, `ANTY_BUILD_SWAY`, `ANTY_BUILD_OPENBOX`, `ANTY_BUILD_KDE`.
+By default `build.sh` builds `00-base.squashfs`, `01-sway.squashfs`,
+`02-openbox.squashfs` and `firmware.squashfs`; set `ANTY_BUILD_KDE=1` to add
+`03-kde.squashfs`.
 
 ## Run in QEMU
 
@@ -104,12 +119,17 @@ to override the defaults.
    USB stick and booting from Ventoy are supported as well.
 2. Run `anty-install` from the live session.
 3. Pick the interface language (English or Русский), then follow the
-   seven-step wizard: welcome, user account and hostname, password,
-   timezone, keyboard layout, disk & partitioning (auto GPT/UEFI layout or
-   manual `cfdisk`), then review the summary and confirm the install. Each
-   step shows its progress in the backtitle, and Cancel goes one step back.
-   The chosen keyboard layout is written into the Sway config of the
-   installed system.
+   eight-step wizard: welcome, user account and hostname, password,
+   timezone, keyboard layout, desktop environment (Sway / Openbox / KDE from
+   the modules available on the ISO), disk & partitioning (auto GPT/UEFI
+   layout or manual `cfdisk`), then review the summary and confirm the
+   install. Each step shows its progress in the backtitle, and Cancel goes
+   one step back. Only the base image and the chosen environment module are
+   unpacked to disk; the keyboard layout and session autostart are written
+   for the installed system.
+   On boot, pass `anty.de=sway`, `anty.de=openbox` or `anty.de=kde` to the
+   kernel (also selectable in the GRUB/Syslinux menu) to choose the live
+   environment.
 4. Reboot into the installed system.
 5. Run `anty-config` to set up Wi-Fi, Bluetooth, display scaling, audio or to
    update the system. The same tool is available on the live medium.
@@ -153,8 +173,9 @@ anty/
 ├── build.sh              # builds the live ISO from Alpine packages
 ├── run.sh                # QEMU launcher
 ├── assets/
+│   ├── banner.png        # README banner
 │   ├── logo.txt          # ASCII ant used by the live console and installer
-│   └── wallpapers/       # wallpapers copied into the image
+│   └── wallpapers/       # wallpapers copied into the base image
 ├── README.md
 └── anty.iso              # generated by build.sh
 ```

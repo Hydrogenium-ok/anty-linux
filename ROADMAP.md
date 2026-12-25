@@ -20,16 +20,18 @@
 * **Hybrid Boot (`UEFI` + `Legacy BIOS` + `dd` + `Ventoy`):** full boot compatibility across modern and legacy hardware.
 * **Bilingual Installer (`EN` / `RU`) & Keyboard Layout Selector:** choose installer language and XKB layout (`us`, `us,ru`, `us,de`, `us,fr`, etc.) during setup.
 
-### `v0.5` — Daily Driver Polish & Post-Install Tooling *(Current — Dec 13, 2026)*
+### `v0.5` — Daily Driver Polish & Post-Install Tooling *(Released: Dec 13, 2026)*
 * **Ultra-light non-GTK bar** (`yambar`, ~0.27 MB vs ~1.9 MB for Waybar) with the strict `darkmono` palette: `#000000` background, `#FFFFFF` text, 1px borders, zero radius; Sway workspaces, EN/RU layout, PipeWire volume, network, battery and clock.
 * **Post-install TUI configuration center (`anty-config`):** manage Wi-Fi, Bluetooth, displays/scaling, audio, and system updates in one place, using the installer's monochrome whiptail palette.
 * **Essential daily toolkit:** `lf` file manager, `imv` image viewer, archive tools (`7zip`, `unzip`, `xz`, `zstd`, `tar`), and complete Unicode/icon font coverage (`font-dejavu`, `font-noto-emoji`, `font-awesome`).
 
-### `v0.7` — Multi-Environment Profiles & Project Support
-* **Modular DE/WM build profiles** in `build.sh` and `anty-install`:
-  * `sway` (default zero-radius monochrome flagship);
-  * `kde` (minimal monochrome KDE Plasma edition);
-  * `openbox` / `dwm` (lightweight X11 edition for legacy laptops).
+### `v0.6` — Modular Environment Architecture *(Current — Dec 24, 2026)*
+* **Base + environment `.squashfs` modules:** `00-base.squashfs` (Alpine, OpenRC, seatd, PipeWire/WirePlumber, `darkmono` theme, wallpapers, `anty-install`, `anty-config`) plus `01-sway.squashfs` (Wayland flagship), `02-openbox.squashfs` (ultra-light X11 with square Openbox theme and tint2), and optional `03-kde.squashfs` (minimal monochrome Plasma with `DarkMono.colors`).
+* **Boot-time selection:** initramfs reads `anty.de=sway|openbox|kde` (default `sway`) and overlays only the base + chosen module; GRUB and Syslinux menus list the environments in the monochrome style.
+* **Installer integration:** `anty-install` adds an environment selection step, unpacks only the base and selected module, writes `/etc/anty/environment` and sets up session autostart.
+* **Display & Scaling everywhere:** `anty-config` supports `wlr-randr` on Wayland and `xrandr` on X11. Build flags `ANTY_BUILD_SWAY`, `ANTY_BUILD_OPENBOX`, `ANTY_BUILD_KDE` control which modules are produced.
+
+### `v0.7` — Project Support & Community
 * **Community Support:** voluntary coffee/donation links via `.github/FUNDING.yml` and `README.md`.
 
 ### `v1.0` — Stable Release
