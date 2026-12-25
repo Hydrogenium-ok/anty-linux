@@ -3961,9 +3961,10 @@ export XDG_CURRENT_DESKTOP=openbox
 export GTK_THEME=darkmono
 export HOME=${HOME:-/home/anty}
 export XAUTHORITY="$HOME/.Xauthority"
-exec startx "$HOME/.xinitrc" -- :0 -nolisten tcp vt7
+exec startx "$HOME/.xinitrc" -- :0 -nolisten tcp vt"${XDG_VTNR:-1}" -keeptty
 OBSTART
 chmod +x "$MOD_OPENBOX/usr/local/bin/anty-start-openbox"
+[ -f "$MOD_OPENBOX/usr/libexec/Xorg" ] && chmod 4755 "$MOD_OPENBOX/usr/libexec/Xorg"
 
 # --- окружение 03-kde: минимальный монохромный Plasma ----------------------
 log "Настройка модуля KDE (DarkMono)..."
