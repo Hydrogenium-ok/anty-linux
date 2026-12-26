@@ -762,7 +762,7 @@ chown -R 1000:1000 "$ROOTFS/home/anty"
 # --- doas/sudo --------------------------------------------------------------
 mkdir -p "$ROOTFS/etc/doas.d"
 cat > "$ROOTFS/etc/doas.d/doas.conf" <<'EOF'
-permit nopass keepenv { WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK } :wheel
+permit nopass setenv { WAYLAND_DISPLAY XDG_RUNTIME_DIR SWAYSOCK } :wheel
 EOF
 chmod 600 "$ROOTFS/etc/doas.d/doas.conf"
 
