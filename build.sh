@@ -3762,9 +3762,27 @@ cat > "$MOD_OPENBOX/home/anty/.config/openbox/rc.xml" <<'OBRC'
     <keybind key="A-Tab"><action name="NextWindow"/></keybind>
   </keyboard>
   <mouse>
-    <contextFrame>frame</contextFrame>
-    <contextClient>client</contextClient>
     <dragThreshold>8</dragThreshold>
+    <context name="Frame">
+      <mousebind button="A-Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+      <mousebind button="A-Left" action="Drag"><action name="Move"/></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="Resize"/></mousebind>
+    </context>
+    <context name="Titlebar">
+      <mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+      <mousebind button="Left" action="Drag"><action name="Move"/></mousebind>
+      <mousebind button="Left" action="DoubleClick"><action name="ToggleMaximize"/></mousebind>
+    </context>
+    <context name="Top"><mousebind button="Left" action="Drag"><action name="Resize"><edge>top</edge></action></mousebind></context>
+    <context name="Bottom"><mousebind button="Left" action="Drag"><action name="Resize"><edge>bottom</edge></action></mousebind></context>
+    <context name="Left"><mousebind button="Left" action="Drag"><action name="Resize"><edge>left</edge></action></mousebind></context>
+    <context name="Right"><mousebind button="Left" action="Drag"><action name="Resize"><edge>right</edge></action></mousebind></context>
+    <context name="Client">
+      <mousebind button="Left" action="Press"><action name="Focus"/><action name="Raise"/></mousebind>
+    </context>
+    <context name="Root">
+      <mousebind button="Right" action="Press"><action name="ShowMenu"><menu>root-menu</menu></action></mousebind>
+    </context>
   </mouse>
   <applications/>
 </openbox_config>
@@ -3801,49 +3819,52 @@ OBAUTO
 
 cat > "$MOD_OPENBOX/home/anty/.config/tint2/tint2rc" <<'TINT2'
 # anty darkmono tint2: #000000 background, #FFFFFF text, 1px border, radius 0.
-# Background 0: panel/task/clock (black, white 1px border).
+# Background 1: panel/task/clock (black, white 1px border).
 rounded = 0
 border_width = 1
+border_sides = T
 background_color = #000000 100
 border_color = #ffffff 100
-# Background 1: active task (white, black text).
+# Background 2: active task (white, black text).
 rounded = 0
 border_width = 1
 background_color = #ffffff 100
 border_color = #ffffff 100
+# Background 3: inactive task/clock (black, no border).
+rounded = 0
+border_width = 0
+background_color = #000000 100
+border_color = #000000 100
 
 panel_monitor = all
 panel_position = bottom center horizontal
 panel_size = 100% 24
 panel_margin = 0 0
-panel_padding = 0 0 0 0
-panel_background_id = 0
-panel_items = T:C
-panel_font = JetBrains Mono 9
-panel_font_color = #ffffff
+panel_padding = 4 0 4
+panel_background_id = 1
+panel_items = TC
 wm_menu = 1
 strut_policy = follow_size
 
 taskbar_mode = single_desktop
-taskbar_padding = 4 2 4
-taskbar_background_id = 0
-taskbar_active_background_id = 0
+taskbar_padding = 2 2 4
+taskbar_background_id = 3
+taskbar_active_background_id = 3
 task_icon = 0
 task_text = 1
-task_maximum_size = 240 24
-task_padding = 6 2
-task_background_id = 0
-task_active_background_id = 1
+task_maximum_size = 220 22
+task_padding = 8 2
+task_background_id = 3
+task_active_background_id = 2
 task_font = JetBrains Mono 9
-task_font_color = #ffffff
-task_active_font_color = #000000
-separator_style = empty
+task_font_color = #ffffff 100
+task_active_font_color = #000000 100
 
 time1_format = %d.%m.%Y %H:%M
 time1_font = JetBrains Mono 9
-clock_font_color = #ffffff
-clock_padding = 6 2
-clock_background_id = 0
+clock_font_color = #ffffff 100
+clock_padding = 8 2
+clock_background_id = 3
 
 TINT2
 
